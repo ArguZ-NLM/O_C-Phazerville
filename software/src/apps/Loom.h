@@ -4211,6 +4211,15 @@ FLASHMEM void AppLoom::DrawMods() const {
       const Modulator* src = BoxSource(track, i);
       char nb[8] = "?";
       if (src) src->OutName(tap & 15, nb, sizeof(nb));
+      // the box fits three letters (Sascha 2026-12-06: ACC.L, CLOCK ran out
+      // of it): a short form here, the bottom line keeps the full name
+      if (strlen(nb) > 3) {
+        static const char* const shorts[][2] = {{"HIGH", "HI"}, {"CLOCK", "CLK"}, {"CHANC", "CHN"}, {"APEX", "APX"}};
+        bool done = false;
+        for (const auto& s : shorts) if (!strcmp(nb, s[0])) { snprintf(nb, sizeof(nb), "%s", s[1]); done = true; }
+        if (!done && strchr(nb, '.')) { const char last = nb[strlen(nb) - 1]; nb[1] = '.'; nb[2] = last; nb[3] = 0; }  // ACC.L: A.L
+        else if (!done) nb[3] = 0;
+      }
       char lb[4];
       snprintf(lb, sizeof(lb), "%c", 'A' + ((tap >> 4) & 7));
       gfxPrint(x + (bw - 7) / 2, 25, lb);
