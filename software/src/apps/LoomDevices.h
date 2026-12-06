@@ -2052,6 +2052,16 @@ FLASHMEM void InputDevice::DrawMini(int x, int y, int w, int h) {
   // nothing coming in for 2 s (or OFF): a microphone, like REC's circle /
   // PLY's arrow; sound brings the bars straight back
   if (std::max(meters[0].v, meters[1].v) >= 0.02f) heard_at = millis();
+  // track B taking track A's output: says so, "A" and an arrow (the box
+  // alone was blank)
+  if (cur[0] == OUT_A) {
+    const int ax = x + (w - 15) / 2;
+    gfxPrint(ax, y + 1, "A");
+    gfxLine(ax + 7, y + 4, ax + 14, y + 4);    // shaft
+    gfxLine(ax + 11, y + 1, ax + 14, y + 4);   // head
+    gfxLine(ax + 11, y + 7, ax + 14, y + 4);
+    return;
+  }
   if (cur[0] == OFF || millis() - heard_at > 2000) {
     const int cx = x + w / 2;
     gfxFrame(cx - 2, y, 5, 6);                // capsule
