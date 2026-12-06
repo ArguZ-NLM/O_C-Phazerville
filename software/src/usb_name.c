@@ -7,8 +7,14 @@
 // Edit these lines to create your own name.  The length must
 // match the number of characters in your custom name.
 
+#ifdef LOOM_ONLY
+// LOOM builds: the module shows up as LOOM (USB, MIDI port, card mode)
+#define MIDI_NAME {'L','O','O','M'}
+#define MIDI_NAME_LEN 4
+#else
 #define MIDI_NAME {'P','h','a','z','e','r','v','i','l','l','e'}
 #define MIDI_NAME_LEN 11
+#endif
 
 // Do not change this part.  This exact format is required by USB.
 

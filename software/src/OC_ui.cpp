@@ -367,7 +367,11 @@ UiMode Ui::Splashscreen(bool &reset_settings, uint8_t phase) {
         graphics.setPrintPos(28, 23);
         graphics.print(" Welcome to");
         graphics.setPrintPos(28, 33);
+#ifdef LOOM_ONLY
+        graphics.print("   LOOM!");
+#else
         graphics.print("Phazerville!");
+#endif
       }
 
       while (event_queue_.available())
