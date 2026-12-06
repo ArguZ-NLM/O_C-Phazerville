@@ -56,8 +56,10 @@ void PsramTraceDrop(void* p);
 #define PSRAM_HERE() uint32_t(__builtin_return_address(0))
 #endif
 
-// a zeroed block, in PSRAM if there is room (else in RAM2, like extmem_calloc)
-__attribute__((noinline)) inline void* PsramAlloc(size_t n) {
+// a zeroed block, in PSRAM if there is room (else in RAM2, like extmem_calloc).
+// zero false: not cleared (a big buffer that is written before it is read:
+// clearing 2 x 1.4 MB took ~0.4 s, the whole module waiting)
+__attribute__((noinline)) inline void* PsramAlloc(size_t n, bool zero = true) {
 #if defined(ARDUINO_TEENSY41)
   if (external_psram_size) {
     smalloc_pool& pool = extmem_smalloc_pool;
@@ -68,7 +70,7 @@ __attribute__((noinline)) inline void* PsramAlloc(size_t n) {
     if (p) {
       // (cleared all the same: an engine still writing while its block
       // went back would leave something in "free" memory)
-      PsramZero(p, n);
+      if (zero) PsramZero(p, n);
       psram_used += n;
 #ifdef PSRAM_TRACE
       PsramTraceAdd(p, n, PSRAM_HERE());
@@ -81,6 +83,36 @@ __attribute__((noinline)) inline void* PsramAlloc(size_t n) {
 }
 
 inline void PsramFree(void* p);
+
+// the two biggest free pieces of the pool, in bytes one block can take
+// (one pass over it, ~50 ms with 2.6 MB free; a failing PsramAlloc walks
+// as much, so a buffer is sized with this first instead of trying sizes)
+extern "C" int smalloc_is_alloc(struct smalloc_pool*, struct smalloc_hdr*);
+inline size_t PsramBiggest(size_t* second = nullptr) {
+  size_t b1 = 0, b2 = 0;
+#if defined(ARDUINO_TEENSY41)
+  if (external_psram_size) {
+    smalloc_pool& pool = extmem_smalloc_pool;
+    constexpr size_t HDR = 3 * sizeof(size_t);  // (smalloc's header: rsz, usz, tag)
+    char* const base = static_cast<char*>(pool.pool);
+    char* const end = base + pool.pool_size;
+    auto taken = [&](char* h) { return smalloc_is_alloc(&pool, reinterpret_cast<struct smalloc_hdr*>(h)); };
+    char* h = base;
+    while (h < end) {
+      if (taken(h)) { h += HDR + reinterpret_cast<size_t*>(h)[0] + HDR; continue; }
+      char* f = h;
+      // (free memory is kept zeroed: rsz 0 there, no need to check the tag)
+      while (f < end && (reinterpret_cast<size_t*>(f)[0] == 0 || !taken(f))) f += HDR;
+      const size_t gap = size_t(f - h);
+      const size_t use = gap > 3 * HDR ? gap - 3 * HDR : 0;  // its header, the check tag, slack
+      if (use > b1) { b2 = b1; b1 = use; } else if (use > b2) b2 = use;
+      h = f;
+    }
+  }
+#endif
+  if (second) *second = b2;
+  return b1;
+}
 
 // working memory an engine touches every block: RAM2 if there is room
 // (quicker), PSRAM when RAM2's heap is short. Zeroed. FastFree gives

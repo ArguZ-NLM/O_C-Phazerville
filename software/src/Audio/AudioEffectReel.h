@@ -83,6 +83,19 @@ public:
   static constexpr size_t PARK = 2 * AUDIO_BLOCK_SAMPLES;
   // UI thread, while EMPTY, right before the press that starts REC
   bool Grow(float secs) {
+    // sized from the pool's two biggest pieces (both buffers in the biggest,
+    // or one in each): one pass, then the right size at once. Trying 16 s,
+    // 15 s ... down walked the whole pool for each miss, ~1.5 s with the
+    // screen and the knobs stopped and REC starting that late (2026-12-06)
+    size_t second = 0;
+    const size_t first = PsramBiggest(&second);
+    const size_t fit = std::max(first / 2, std::min(first, second)) / sizeof(int16_t);
+    const int fits = int(std::min<float>(secs, float(fit) / AUDIO_SAMPLE_RATE_EXACT));
+    if (fits >= 1) {
+      const size_t n = size_t(fits * AUDIO_SAMPLE_RATE_EXACT);
+      if (n <= cap || Swap(n, false)) return true;
+      secs = fits - 1;  // (not after all: on down, as before)
+    }
     for (int s = int(secs); s >= 1; s--) {
       const size_t n = size_t(s * AUDIO_SAMPLE_RATE_EXACT);
       if (n <= cap) return true;
@@ -349,8 +362,8 @@ private:
   // a new, empty buffer of n frames swapped in between two audio updates
   // (cleared or not: REC writes before anything is read)
   bool Swap(size_t n, bool clear) {
-    int16_t* l = static_cast<int16_t*>(clear ? PsramAlloc((n) * (sizeof(int16_t))) : PsramAlloc(n * sizeof(int16_t)));
-    int16_t* r = l ? static_cast<int16_t*>(clear ? PsramAlloc((n) * (sizeof(int16_t))) : PsramAlloc(n * sizeof(int16_t))) : nullptr;
+    int16_t* l = static_cast<int16_t*>(PsramAlloc(n * sizeof(int16_t), clear));
+    int16_t* r = l ? static_cast<int16_t*>(PsramAlloc(n * sizeof(int16_t), clear)) : nullptr;
     if (!l || !r) { if (l) PsramFree(l); return false; }
     int16_t* old[2];
     AudioNoInterrupts();
