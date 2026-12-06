@@ -7818,7 +7818,9 @@ FLASHMEM void ModalDevice::DrawViz(int x, int y, int w, int h) {
   } else {
     // strings: one (STRNG) or the sympathetic set, each a wave
     const int strings = (model == RingsVoice::SYMPATHETIC || model == RingsVoice::SYMPATHETIC_QUANTIZED) ? 4 : 1;
-    const float amp = out_m.v * (h / (2.0f * strings) - 1);
+    // the meter's level drawn 2.5x as wide (Sascha 2026-12-06: the strings
+    // hardly moved), held inside the string's own lane
+    const float amp = std::min(1.0f, out_m.v * 2.5f) * (h / (2.0f * strings) - 1);
     const float t = millis() * 0.02f;
     for (int s = 0; s < strings; s++) {
       const int cy = y + (2 * s + 1) * h / (2 * strings);
