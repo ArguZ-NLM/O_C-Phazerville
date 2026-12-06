@@ -14,6 +14,10 @@
 
 #include <MTP_Teensy.h>
 #include <usb_mtp.h>
+void watchdog_feed();  // Main.cpp
+// set while MTP.loop() runs (CARD), fed once a second by FeedWhileMtp
+static volatile bool mtp_working = false;
+static void FeedWhileMtp() { if (mtp_working) watchdog_feed(); }
 #include "../Mp3ToWav.h"
 
 // the quick listen is Loom's (Loom is paused while CARD is open)
@@ -272,7 +276,18 @@ FLASHMEM void AppCard::Loop() {
   // (a computer connecting while an MP3 is converted waits for it)
   if (conv.state() != Mp3ToWav::BUSY) {
     if (usb_mtp_available()) mtp_heard_at = millis();
+    // a file coming in is written whole inside MTP.loop(): a big one takes
+    // longer than the 6 s hang check allows, which restarted the module
+    // halfway (an empty file left behind). One timer, started once and never
+    // stopped (stopping it raced its own interrupt: a jump to 0), tells the
+    // watchdog we're alive once a second while MTP works; a real hang still
+    // gets the 128 s reset.
+    static IntervalTimer copy_feeder;
+    static bool feeder_on = false;
+    if (!feeder_on) feeder_on = copy_feeder.begin(FeedWhileMtp, 1000000);
+    mtp_working = true;
     MTP.loop();
+    mtp_working = false;
   }
 #ifdef CARD_LISTEN
   if (autoplay && auto_due && millis() - auto_at >= 100) { auto_due = false; Listen(sel); }
