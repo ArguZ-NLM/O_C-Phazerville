@@ -2327,8 +2327,9 @@ FLASHMEM void ReelDevice::NudgeMode(int p, int dir) {
   Apply(SNAP);
 }
 
-// START / END being set: the zoom; on the beats the grid, and off the beat
-// how far into it ("3/16")
+// START / END being set: the zoom; on the beats the grid, and which step of
+// the beat the edge is on, counted from 1 like a DAW's bar.beat.step ("1/16"
+// on the beat, "4/16" three sixteenths past it; Sascha 2026-12-07)
 FLASHMEM bool ReelDevice::EditLabel(int p, char* buf, size_t n) const {
   if (p != START && p != END) return false;
   if (!OnBeats()) { FormatSpoolZoom(mode[p], buf, n); return true; }
@@ -2337,7 +2338,7 @@ FLASHMEM bool ReelDevice::EditLabel(int p, char* buf, size_t n) const {
   char tmp[12];
   int sub = 0;
   FormatBeat(EdgeAt(p), tmp, sizeof(tmp), &sub);
-  snprintf(buf, n, "%d/%d", sub, div);
+  snprintf(buf, n, "%d/%d", sub + 1, div);
   return true;
 }
 
@@ -5469,9 +5470,10 @@ FLASHMEM void PlayerDevice::FormatBeat(size_t at, char* buf, size_t n, int* sub_
   snprintf(buf, n, "B%ld", b + 1);
 }
 
-// START / END being edited: the zoom; on the beats the grid, and off the
-// beat how far into it the edge is ("3/16": three sixteenths past the beat
-// the number below shows; "0/16" on the beat)
+// START / END being edited: the zoom; on the beats the grid, and which step
+// of the beat the edge is on, counted from 1 like a DAW's bar.beat.step
+// ("1/16" on the beat the number below shows, "4/16" three sixteenths past
+// it; Sascha 2026-12-07: 1/2 and 2/2, not 0/2 and 1/2)
 FLASHMEM bool PlayerDevice::EditLabel(int p, char* buf, size_t n) const {
   if (p != START && p != END) return false;
   if (!OnBeats()) { FormatZoom(mode[p], buf, n); return true; }
@@ -5481,7 +5483,7 @@ FLASHMEM bool PlayerDevice::EditLabel(int p, char* buf, size_t n) const {
   int sub = 0;
   const size_t fr = Frames();
   FormatBeat(cur[p] == val[p] ? EdgeAt(p) : size_t(uint64_t(val[p]) * fr / 10000), tmp, sizeof(tmp), &sub);
-  snprintf(buf, n, "%d/%d", sub, div);
+  snprintf(buf, n, "%d/%d", sub + 1, div);
   return true;
 }
 
