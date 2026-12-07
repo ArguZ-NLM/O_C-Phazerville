@@ -23,3 +23,12 @@ struct usb_string_descriptor_struct usb_string_product_name = {
         3,
         MIDI_NAME
 };
+
+#ifdef LOOM_ONLY
+// LOOM builds: the maker the computer shows is NLM, not Teensyduino
+struct usb_string_descriptor_struct usb_string_manufacturer_name = {
+        2 + 3 * 2,
+        3,
+        {'N','L','M'}
+};
+#endif
