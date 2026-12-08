@@ -228,7 +228,8 @@ namespace loom {
   uint8_t cv_out_src[NUM_CV_OUTS] = {OUT_L, OUT_L + 1, OUT_L + 2, OUT_L + 3, OUT_R, OUT_R + 1, OUT_R + 2, OUT_R + 3};
   uint8_t cv_out_bypass = 0;  // bit per output: 0 V, source kept
   // the MIDI outputs A-H (page 4): each sends a source as notes or CC on its
-  // own channel (9-16 at first) to NOTES OUT's ports. SOURCE FOLLOW (at
+  // own channel (CHAN: OFF at first, sending nothing, or 1-16; Sascha
+  // 2026-12-08) to NOTES OUT's ports. SOURCE FOLLOW (at
   // first) is whatever its CV output plays (DREAM's or SID's notes too),
   // else off or a source as on the CV outputs. TYPE AUTO: notes when the
   // source plays notes, a gate on the clock, CC for the rest; NOTE a new
@@ -238,9 +239,9 @@ namespace loom {
   enum { MT_AUTO, MT_NOTE, MT_GATE, MT_CC, MT_TYPES };
   struct MidiOutCfg { uint8_t src, chan, type, num; };
   MidiOutCfg midi_out_cfg[NUM_CV_OUTS] = {
-    {MO_FOLLOW, 9, MT_AUTO, 1}, {MO_FOLLOW, 10, MT_AUTO, 1}, {MO_FOLLOW, 11, MT_AUTO, 1}, {MO_FOLLOW, 12, MT_AUTO, 1},
-    {MO_FOLLOW, 13, MT_AUTO, 1}, {MO_FOLLOW, 14, MT_AUTO, 1}, {MO_FOLLOW, 15, MT_AUTO, 1}, {MO_FOLLOW, 16, MT_AUTO, 1}};
-  constexpr MidiOutCfg MIDI_OUT_DEFAULT(int k) { return {MO_FOLLOW, uint8_t(9 + k), MT_AUTO, 1}; }
+    {MO_FOLLOW, 0, MT_AUTO, 1}, {MO_FOLLOW, 0, MT_AUTO, 1}, {MO_FOLLOW, 0, MT_AUTO, 1}, {MO_FOLLOW, 0, MT_AUTO, 1},
+    {MO_FOLLOW, 0, MT_AUTO, 1}, {MO_FOLLOW, 0, MT_AUTO, 1}, {MO_FOLLOW, 0, MT_AUTO, 1}, {MO_FOLLOW, 0, MT_AUTO, 1}};
+  constexpr MidiOutCfg MIDI_OUT_DEFAULT(int) { return {MO_FOLLOW, 0, MT_AUTO, 1}; }
   // what each one sends now (the main loop's, read by the screen)
   struct MidiOutState {
     int8_t note = -1;     // the note held, -1 none
@@ -4780,6 +4781,7 @@ FLASHMEM void AppLoom::MidiOutputs() {
     // what it sends: AUTO works it out from the source
     int type = c.type;
     if (type == MT_AUTO) type = kind == K_PITCH ? MT_NOTE : kind == K_CLOCK ? MT_GATE : MT_CC;
+    if (!c.chan) kind = K_NONE;          // (CHAN OFF: sends nothing)
     if (kind == K_NONE) type = MT_NOTE;  // (nothing: no note, and no CC sent)
     // the note it should hold now (-1 none)
     int note = -1;
@@ -4830,7 +4832,7 @@ FLASHMEM void AppLoom::AdjustMidiOut(int k, int field, int dir) {
       c.src = uint8_t(at(constrain(pos(c.src) + dir, 0, int(OUT_SOURCES))));
       break;
     }
-    case 1: c.chan = uint8_t(constrain(c.chan + dir, 1, 16)); break;
+    case 1: c.chan = uint8_t(constrain(c.chan + dir, 0, 16)); break;  // (0: OFF)
     case 2: c.type = uint8_t(constrain(c.type + dir, 0, MT_TYPES - 1)); break;
     case 3: c.num = uint8_t(constrain(c.num + dir, 0, 127)); break;
   }
@@ -4856,7 +4858,7 @@ FLASHMEM void AppLoom::DrawMidiOutputs() const {
       gfxPrint(2, y, names[f]);
       switch (f) {
         case 0: FormatMidiOutSource(ko, c.src, buf, sizeof(buf), true); break;
-        case 1: snprintf(buf, sizeof(buf), "%d", c.chan); break;
+        case 1: if (c.chan) snprintf(buf, sizeof(buf), "%d", c.chan); else snprintf(buf, sizeof(buf), "OFF"); break;
         case 2: snprintf(buf, sizeof(buf), "%s", TYPE_NAMES[c.type]); break;
         case 3: FormatMidiOutNum(c.type == MT_CC || (c.type == MT_AUTO && midi_out_state[ko].type == MT_CC) ? MT_CC : MT_GATE,
                                  c.num, buf, sizeof(buf)); break;
@@ -4884,9 +4886,11 @@ FLASHMEM void AppLoom::DrawMidiOutputs() const {
     const MidiOutState& st = midi_out_state[k];
     snprintf(buf, sizeof(buf), "%c", 'A' + k);
     gfxPrint(x + 2, y + 2, buf);
-    snprintf(buf, sizeof(buf), "%d", c.chan);
+    if (c.chan) snprintf(buf, sizeof(buf), "%d", c.chan); else snprintf(buf, sizeof(buf), "OFF");
     gfxPrint(x + bw - 2 - 6 * int(strlen(buf)), y + 2, buf);
-    if (st.type == MT_CC) {
+    if (!c.chan) {
+      // (off: nothing sent)
+    } else if (st.type == MT_CC) {
       gfxFrame(x + 2, y + 12, bw - 5, 6);
       const int fill = st.cc >= 0 ? int(st.cc / 127.0f * (bw - 7) + 0.5f) : 0;
       if (fill > 0) gfxRect(x + 3, y + 13, fill, 4);
@@ -4904,7 +4908,8 @@ FLASHMEM void AppLoom::DrawMidiOutputs() const {
   char src[16];
   FormatMidiOutSource(ko, c.src, src, sizeof(src), false);
   const int ty = c.type == MT_AUTO ? midi_out_state[ko].type : c.type;
-  if (ty == MT_CC) snprintf(buf, sizeof(buf), "%s ch%d CC%d%s", src, c.chan, c.num, c.type == MT_AUTO ? " A" : "");
+  if (!c.chan) snprintf(buf, sizeof(buf), "%s  off (CHAN)", src);
+  else if (ty == MT_CC) snprintf(buf, sizeof(buf), "%s ch%d CC%d%s", src, c.chan, c.num, c.type == MT_AUTO ? " A" : "");
   else snprintf(buf, sizeof(buf), "%s ch%d %s%s", src, c.chan, TYPE_NAMES[ty], c.type == MT_AUTO ? " A" : "");
   gfxPrint(0, 56, buf);
 }
@@ -5843,7 +5848,7 @@ FLASHMEM void AppLoom::LoadFile() {
                 for (int k = 0; k < NUM_CV_OUTS; k++) {
                   MidiOutCfg c = {q[9 + 4 * k], q[10 + 4 * k], q[11 + 4 * k], q[12 + 4 * k]};
                   if (c.src > MO_FOLLOW) c.src = MO_FOLLOW;
-                  if (c.chan < 1 || c.chan > 16) c.chan = uint8_t(9 + k);
+                  if (c.chan > 16) c.chan = 0;
                   if (c.type >= MT_TYPES) c.type = MT_AUTO;
                   if (c.num > 127) c.num = 1;
                   midi_out_cfg[k] = c;
