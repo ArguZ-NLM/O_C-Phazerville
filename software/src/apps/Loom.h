@@ -499,6 +499,14 @@ private:
   int test_mode = 0;        // the outputs: CHASE, OCTAVES, RAMP, SET, ZERO (R turns)
   void DrawTestPage() const;
   void WriteTestOutputs();
+  float TestVolts(int o, uint32_t ms) const;
+  // TEST's MIDI: output A..H on channels 1-8, its voltage as CC 1, a note
+  // while it plays one (CHASE high, OCTAVES its octave); main loop
+  void SendTestMidi();
+  bool test_midi_on = false;
+  int8_t test_note[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+  int8_t test_cc[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+  uint32_t test_midi_at = 0;
   bool fw_confirm = false;  // held to the end: R flash mode, L cancel (Loom still runs)
   bool OnClockPage() const { return view == DEVICE && focus_mod && mod_cursor == loom::CLK_CURSOR && !mod_mode && !trig_mode; }
   void FirmwareUpdate();
@@ -2052,6 +2060,7 @@ FLASHMEM void AppLoom::MainLoop() {
   if (loop_prev && loop_now - loop_prev > loop_gap_max) loop_gap_max = loop_now - loop_prev;
   loop_prev = loop_now;
   if (active) ReadMIDI();
+  SendTestMidi();
   loom::g_thrums.Step();  // the card's folders, THRUMS' starter waves
   {
     using namespace loom;
@@ -4352,29 +4361,86 @@ FLASHMEM void AppLoom::DrawClockPage() const {
 // OCTAVES an octave each (A 1.2 V .. H 9.6 V; on the Serge A -3 V .. H +4 V),
 // RAMP up and down the whole range in 4 s, each output 1/8 behind the one
 // before (evenly spread), ZERO all at 0 V
+FLASHMEM float AppLoom::TestVolts(int o, uint32_t ms) const {
+  const bool buchla = NorthernLightModular;
+  switch (test_mode) {
+    case 0: return int((ms / 500) % 8) == o ? (buchla ? 10.0f : 5.0f) : 0.0f;
+    // whole octaves, exactly the calibrated points: Buchla A 1.2 V .. H 9.6 V,
+    // Serge A -3 V .. H +4 V
+    case 1: return buchla ? 1.2f * (o + 1) : float(o - 3);
+    case 2: {
+      // each output an eighth of the cycle on from the one before (A first)
+      const float ph = ((ms + 4000 - o * 500) % 4000) / 4000.0f;
+      const float tri = ph < 0.5f ? ph * 2.0f : 2.0f - ph * 2.0f;
+      return buchla ? tri * 10.0f : tri * 10.0f - 5.0f;
+    }
+    // SET: Buchla all at 10 V; Serge alternating -5 V / +5 V (A -5, B +5 ...)
+    case 3: return buchla ? 10.0f : (o & 1 ? 5.0f : -5.0f);
+    default: return 0.0f;
+  }
+}
+
 FLASHMEM void AppLoom::WriteTestOutputs() {
   const bool buchla = NorthernLightModular;
   const uint32_t ms = millis();
   for (int o = 0; o < DAC_CHANNEL_COUNT; o++) {
-    float v = 0.0f;
-    switch (test_mode) {
-      case 0: v = int((ms / 500) % 8) == o ? (buchla ? 10.0f : 5.0f) : 0.0f; break;
-      // whole octaves, exactly the calibrated points: Buchla A 1.2 V .. H 9.6 V,
-      // Serge A -3 V .. H +4 V
-      case 1: v = buchla ? 1.2f * (o + 1) : float(o - 3); break;
-      case 2: {
-        // each output an eighth of the cycle on from the one before (A first)
-        const float ph = ((ms + 4000 - o * 500) % 4000) / 4000.0f;
-        const float tri = ph < 0.5f ? ph * 2.0f : 2.0f - ph * 2.0f;
-        v = buchla ? tri * 10.0f : tri * 10.0f - 5.0f;
-        break;
-      }
-      // SET: Buchla all at 10 V; Serge alternating -5 V / +5 V (A -5, B +5 ...)
-      case 3: v = buchla ? 10.0f : (o & 1 ? 5.0f : -5.0f); break;
-      default: break;
-    }
     // (an octave is 1.2 V on the Buchla, 1 V on the Serge)
-    HS::frame.Out(DAC_CHANNEL(o), int(v / (buchla ? 1.2f : 1.0f) * ONE_OCTAVE));
+    HS::frame.Out(DAC_CHANNEL(o), int(TestVolts(o, ms) / (buchla ? 1.2f : 1.0f) * ONE_OCTAVE));
+  }
+}
+
+// TEST's MIDI, to USB both ways (a computer, a synth on the USB host) and
+// the MIDI jack, as DREAM's: output A..H on channel 1..8. CC 1 its voltage
+// over the range (Serge -5..+5 V, Buchla 0..10 V -> 0..127), sent when it
+// changes, at most every 20 ms (the jack's 31250 baud: RAMP's eight CCs fit); CHASE plays C4 on the output that is high, OCTAVES holds
+// C1 (A) .. C8 (H). Leaving the page lets every note go (no send_now: see
+// DREAM's SendMidi)
+FLASHMEM void AppLoom::SendTestMidi() {
+  auto send = [](uint8_t kind, uint8_t d1, uint8_t d2, uint8_t ch) {
+    if (kind == 0x90) {
+      usbMIDI.sendNoteOn(d1, d2, ch);
+      for (auto& h : usbHostMIDI) h.sendNoteOn(d1, d2, ch);
+      if (MIDI_Uses_Serial8) MIDI1.sendNoteOn(d1, d2, ch);
+    } else if (kind == 0x80) {
+      usbMIDI.sendNoteOff(d1, d2, ch);
+      for (auto& h : usbHostMIDI) h.sendNoteOff(d1, d2, ch);
+      if (MIDI_Uses_Serial8) MIDI1.sendNoteOff(d1, d2, ch);
+    } else {
+      usbMIDI.sendControlChange(d1, d2, ch);
+      for (auto& h : usbHostMIDI) h.sendControlChange(d1, d2, ch);
+      if (MIDI_Uses_Serial8) MIDI1.sendControlChange(d1, d2, ch);
+    }
+  };
+  if (!test_page || !active) {
+    if (!test_midi_on) return;
+    for (int o = 0; o < 8; o++) {
+      if (test_note[o] >= 0) send(0x80, uint8_t(test_note[o]), 0, uint8_t(o + 1));
+      test_note[o] = test_cc[o] = -1;
+    }
+    test_midi_on = false;
+    return;
+  }
+  const uint32_t ms = millis();
+  if (test_midi_on && ms - test_midi_at < 20) return;
+  test_midi_at = ms;
+  test_midi_on = true;
+  const bool buchla = NorthernLightModular;
+  for (int o = 0; o < 8; o++) {
+    const float v = TestVolts(o, ms);
+    const float x = buchla ? v / 10.0f : (v + 5.0f) / 10.0f;
+    const int8_t cc = int8_t(constrain(int(x * 127.0f + 0.5f), 0, 127));
+    const int8_t note = test_mode == 0 ? (v > 0.0f ? 60 : -1)
+                      : test_mode == 1 ? int8_t(24 + 12 * o) : -1;
+    const uint8_t ch = uint8_t(o + 1);
+    if (note != test_note[o]) {
+      if (test_note[o] >= 0) send(0x80, uint8_t(test_note[o]), 0, ch);
+      if (note >= 0) send(0x90, uint8_t(note), 100, ch);
+      test_note[o] = note;
+    }
+    if (cc != test_cc[o]) {
+      send(0xB0, 1, uint8_t(cc), ch);
+      test_cc[o] = cc;
+    }
   }
 }
 
@@ -4383,7 +4449,7 @@ FLASHMEM void AppLoom::WriteTestOutputs() {
 // pattern playing
 FLASHMEM void AppLoom::DrawTestPage() const {
   const bool buchla = NorthernLightModular;
-  gfxPrint(1, 1, PSTR("TEST"));
+  gfxPrint(1, 1, PSTR("TEST MIDI 1-8"));  // (the outputs on MIDI too: SendTestMidi)
   gfxPrint(128 - 6 * 6, 1, PSTR("Y back"));
   gfxInvert(0, 0, 128, 9);
   // the CV inputs in two columns as the jacks sit on the panel (Buchla:

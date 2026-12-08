@@ -479,6 +479,10 @@ FLASHMEM void setup() {
   // Standard MIDI I/O on Serial8, only for Teensy 4.1
   if (MIDI_Uses_Serial8) {
     Serial8.begin(31250);
+    // a longer send queue: a burst (DREAM's notes, TEST's eight CCs) waits
+    // here instead of holding up the main loop until the jack catches up
+    static uint8_t midi1_tx[512];
+    Serial8.addMemoryForWrite(midi1_tx, sizeof(midi1_tx));
     MIDI1.begin(MIDI_CHANNEL_OMNI);
   }
   // USB Host support for 4.1 only

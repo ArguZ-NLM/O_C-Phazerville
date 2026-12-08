@@ -998,18 +998,22 @@ FLASHMEM void DreamDevice::Run() {
 }
 
 // MIDI out (OUT's MIDI): the engine's notes, its four layers on channels 1-4
-// (A) or 5-8 (B), to USB both ways
+// (A) or 5-8 (B), to USB both ways and the MIDI jack (Serial8, when the
+// board has one; Sascha 2026-12-08: nothing came out of the jack before)
 static void DreamMidiSend(uint8_t st, uint8_t d1, uint8_t d2) {
   const uint8_t kind = st & 0xF0, ch = (st & 15) + 1;
   if (kind == 0x90) {
     usbMIDI.sendNoteOn(d1, d2, ch);
     for (auto& h : usbHostMIDI) h.sendNoteOn(d1, d2, ch);
+    if (MIDI_Uses_Serial8) MIDI1.sendNoteOn(d1, d2, ch);
   } else if (kind == 0x80) {
     usbMIDI.sendNoteOff(d1, d2, ch);
     for (auto& h : usbHostMIDI) h.sendNoteOff(d1, d2, ch);
+    if (MIDI_Uses_Serial8) MIDI1.sendNoteOff(d1, d2, ch);
   } else if (kind == 0xB0) {
     usbMIDI.sendControlChange(d1, d2, ch);
     for (auto& h : usbHostMIDI) h.sendControlChange(d1, d2, ch);
+    if (MIDI_Uses_Serial8) MIDI1.sendControlChange(d1, d2, ch);
   }
 }
 
