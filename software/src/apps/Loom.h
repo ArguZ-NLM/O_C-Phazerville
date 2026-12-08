@@ -208,10 +208,14 @@ namespace loom {
   constexpr int CLK_CURSOR = 2 * NUM_MODS;
   constexpr int NUM_CV_OUTS = 8;
   constexpr int OUT_CURSOR = CLK_CURSOR + 1;
-  // then the 32 MIDI maps M1-M32 (page 4)
-  constexpr int MIDI_CURSOR = OUT_CURSOR + NUM_CV_OUTS;
+  // then the MIDI page (page 4): its setup screen (CLOCK IN / OUT, NOTES IN /
+  // OUT, THRU, DREAM's channels), then the 32 MIDI maps M1-M32
+  constexpr int SETUP_CURSOR = OUT_CURSOR + NUM_CV_OUTS;
+  constexpr int MIDI_CURSOR = SETUP_CURSOR + 1;
   constexpr int LAST_CURSOR = MIDI_CURSOR + MIDIMAP_MAX - 1;
-  constexpr bool IsOutCursor(int c) { return c >= OUT_CURSOR && c < MIDI_CURSOR; }
+  // (the files before the setup screen: M1 came right after the CV outputs)
+  constexpr int OLD_MIDI_CURSOR = OUT_CURSOR + NUM_CV_OUTS;
+  constexpr bool IsOutCursor(int c) { return c >= OUT_CURSOR && c < OUT_CURSOR + NUM_CV_OUTS; }
   // what each CV output A-H sends (0-10 V): track L's MOD A-D, track R's
   // MOD A-D, the shared (L+R) E-H or the clock as a gate. Three groups
   // (L / R / LR, the L knob) of up to five (the R knob); off (0) is only
@@ -294,6 +298,11 @@ private:
   int8_t map_field = -1;
   bool map_grab = false;
   bool maps_dirty = false;  // changed here: saved with the global settings on leaving the editor
+  // MIDI setup screen: its row under the cursor (-1: not editing), grabbed
+  int8_t setup_field = -1;
+  bool setup_grab = false;
+  void AdjustMidiSetup(int field, int dir);
+  void DrawMidiSetup() const;
   bool edit_mode = false; // the mode was just changed: show its name
   mutable elapsedMillis mode_shown;
   bool mod_mode = false;  // device view: L enc amount, R enc source
@@ -2961,6 +2970,28 @@ FLASHMEM void AppLoom::OnButton(const UI::Event &event) {
     trig_mode = false;
     return;
   }
+  // MIDI setup screen: R push opens it (then grabs a row), Y steps back,
+  // X leaves the MOD view
+  if (view == MODS && mod_cursor == SETUP_CURSOR) {
+    if (event.type != UI::EVENT_BUTTON_PRESS) return;
+    switch (event.control) {
+      case OC::CONTROL_BUTTON_R:
+        if (setup_field < 0) { setup_field = 0; setup_grab = false; }
+        else setup_grab = !setup_grab;
+        break;
+      case OC::CONTROL_BUTTON_Y:
+        if (setup_grab) setup_grab = false;
+        else if (setup_field >= 0) setup_field = -1;
+        else view = CHAIN;
+        break;
+      case OC::CONTROL_BUTTON_X:
+        setup_field = -1; setup_grab = false;
+        if (back.on) BackToDevice(); else view = CHAIN;
+        break;
+      default: break;
+    }
+    return;
+  }
   // MIDI maps page: R push opens the map (then grabs a field), A learns
   // (the next CC or note), B clears it, Y steps back
   if (view == MODS && mod_cursor >= MIDI_CURSOR) {
@@ -3158,6 +3189,13 @@ FLASHMEM void AppLoom::OnEncoder(const UI::Event &event) {
   }
   // a modulator's own page, or its type on the MODULATORS page: the one to offer next
   if (mod_cursor < CLK_CURSOR && ((view == DEVICE && focus_mod) || (view == MODS && left))) last_mod = mod_cursor;
+  if (view == MODS && mod_cursor == SETUP_CURSOR && setup_field >= 0) {
+    // the setup screen open: R moves through the rows; grabbed, it changes one
+    if (left) return;
+    if (!setup_grab) setup_field = int8_t(constrain(setup_field + dir, 0, MIDI_SETUP_ROWS - 1));
+    else AdjustMidiSetup(setup_field, dir);
+    return;
+  }
   if (view == MODS && mod_cursor >= MIDI_CURSOR && map_field >= 0) {
     // the map's editor: R moves through the fields; grabbed, it changes one
     if (left) return;
@@ -4205,6 +4243,7 @@ FLASHMEM void AppLoom::DrawDevice() const {
 FLASHMEM void AppLoom::DrawMods() const {
   using namespace loom;
   if (mod_cursor >= MIDI_CURSOR) { DrawMidiMaps(); return; }
+  if (mod_cursor == SETUP_CURSOR) { DrawMidiSetup(); return; }
   if (mod_cursor >= OUT_CURSOR) { DrawOutputs(); return; }
   const int page = mod_cursor < NUM_MODS ? 0 : 1;
   if (linked && !page) DrawLinkLabel(1, 0);
@@ -4558,6 +4597,69 @@ FLASHMEM void AppLoom::DrawClockMark(int x, int y) {
 // page 3: the 8 CV outputs, each with its source and its voltage as a bar
 // page 4: the MIDI maps M1-M32 (the same ones Phazerville's Setup edits),
 // in use filled; R push opens one: channel, type, voice, range
+// the MIDI setup screen's rows (see LoomMidi.h's MidiSetup)
+PROGMEM static const char MIDI_SETUP_NAMES[loom::MIDI_SETUP_ROWS][10] = {
+  "CLOCK IN", "CLOCK OUT", "NOTES IN", "NOTE CH", "NOTES OUT", "THRU", "DREAM A", "DREAM B"};
+
+FLASHMEM void AppLoom::AdjustMidiSetup(int field, int dir) {
+  using namespace loom;
+  MidiSetup& m = midi_setup;
+  const MidiSetup was = m;
+  auto step = [dir](uint8_t& v, int lo, int hi) { v = uint8_t(constrain(int(v) + dir, lo, hi)); };
+  switch (field) {
+    case 0: step(m.clock_in, 1, 4); break;
+    case 1: step(m.clock_out, 0, 4); break;
+    case 2: step(m.notes_in, 1, 4); break;
+    case 3: step(m.notes_in_ch, 0, 16); break;
+    case 4: step(m.notes_out, 0, 4); break;
+    case 5: step(m.thru, 0, 4); break;
+    case 6: step(m.dream_ch[0], 1, 13); break;
+    case 7: step(m.dream_ch[1], 1, 13); break;
+  }
+  // notes going somewhere else now: the old place lets go of every note
+  if (m.notes_out != was.notes_out || m.dream_ch[0] != was.dream_ch[0] || m.dream_ch[1] != was.dream_ch[1])
+    MidiAllNotesOff(was.NotesOut());
+  if (m.clock_out != was.clock_out) MidiClockPortsChanged(was.ClockOut());
+  dirty = true;
+}
+
+FLASHMEM void AppLoom::DrawMidiSetup() const {
+  using namespace loom;
+  const MidiSetup& m = midi_setup;
+  gfxPrint(1, 0, PSTR("MIDI SETUP"));
+  DrawClockMark(96, 1);
+  gfxPrint(110, 0, PSTR("4/4"));
+  gfxLine(0, 9, 127, 9);
+  constexpr int VISIBLE = 6;
+  const int top = setup_field < VISIBLE ? 0 : setup_field - VISIBLE + 1;
+  char buf[12];
+  for (int r = top; r < top + VISIBLE && r < MIDI_SETUP_ROWS; r++) {
+    const int y = 12 + (r - top) * 9;
+    gfxPrint(2, y, MIDI_SETUP_NAMES[r]);
+    switch (r) {
+      case 0: snprintf(buf, sizeof(buf), "%s", MIDI_PORT_NAMES[m.clock_in]); break;
+      case 1: snprintf(buf, sizeof(buf), "%s", MIDI_PORT_NAMES[m.clock_out]); break;
+      case 2: snprintf(buf, sizeof(buf), "%s", MIDI_PORT_NAMES[m.notes_in]); break;
+      case 3: if (m.notes_in_ch) snprintf(buf, sizeof(buf), "%d", m.notes_in_ch); else snprintf(buf, sizeof(buf), "OMNI"); break;
+      case 4: snprintf(buf, sizeof(buf), "%s", MIDI_PORT_NAMES[m.notes_out]); break;
+      case 5: snprintf(buf, sizeof(buf), "%s", MIDI_PORT_NAMES[m.thru]); break;
+      case 6: case 7: {
+        const int c = m.dream_ch[r - 6];
+        snprintf(buf, sizeof(buf), "%d-%d", c, c + 3);
+        break;
+      }
+    }
+    gfxPrint(68, y, buf);
+    if (r == setup_field) {
+      gfxInvert(0, y - 1, 64, 9);
+      if (setup_grab) gfxInvert(66, y - 1, 6 * int(strlen(buf)) + 3, 9);
+    }
+  }
+  // (more rows below / above: a small arrow at the side)
+  if (top + VISIBLE < MIDI_SETUP_ROWS) gfxPrint(122, 56, "v");
+  if (top > 0) gfxPrint(122, 11, "^");
+}
+
 FLASHMEM void AppLoom::DrawMidiMaps() const {
   using namespace loom;
   const int m = mod_cursor - MIDI_CURSOR;
@@ -5170,6 +5272,18 @@ FLASHMEM void AppLoom::SaveFile() const {
   // ... and DREAM's settings
   f.write("N", 1);
   for (auto& tr : tracks) WriteDevice(f, tr.dream);
+  // ... and the MIDI setup (its length first, so later ones can add to it),
+  // with the MOD view's cursor as it counts now (ui[] above: before the
+  // setup screen, M1 came right after the CV outputs)
+  f.write("Q", 1);
+  {
+    const MidiSetup& m = midi_setup;
+    const uint8_t q[] = {m.clock_in, m.clock_out, m.notes_in, m.notes_in_ch, m.notes_out, m.thru,
+                         m.dream_ch[0], m.dream_ch[1], uint8_t(mod_cursor)};
+    const uint8_t n = sizeof(q);
+    f.write(&n, 1);
+    f.write(q, n);
+  }
   f.close();
   fs.remove(SAVE_FILE);
   fs.rename(SAVE_TMP, SAVE_FILE);
@@ -5213,6 +5327,7 @@ FLASHMEM void AppLoom::LoadFile() {
   thread_in = -1;  // (the file has it, when B was THREADed)
   thread_spool_in = 0;
   using namespace loom;
+  midi_setup = MidiSetup();  // (a file without one: the defaults)
   for (auto& tr : tracks)
     if (tr.inst[ECHO][1]) static_cast<EchoDevice*>(tr.inst[ECHO][1])->SetOff(0);
   File f = PhzConfig::myfs.open(SAVE_FILE, FILE_READ);
@@ -5284,6 +5399,9 @@ FLASHMEM void AppLoom::LoadFile() {
     focus_mod = ui[4];
     mod_cursor = ui[5] <= LAST_CURSOR ? ui[5] : 0;
     if (version < 3 && mod_cursor == NUM_MODS) mod_cursor = CLK_CURSOR;  // CLOCK was 5th
+    // (counted as before the MIDI setup screen; a file with one ('Q')
+    // gives the cursor again as it counts now)
+    if (mod_cursor >= OLD_MIDI_CURSOR) mod_cursor = int8_t(std::min(LAST_CURSOR, mod_cursor + MIDI_CURSOR - OLD_MIDI_CURSOR));
     for (auto& tr : tracks) {
       uint8_t b = 0;
       if (f.read(&b, 1) == 1) tr.bypass = b & ~1;  // SOURCE can't be bypassed
@@ -5392,8 +5510,20 @@ FLASHMEM void AppLoom::LoadFile() {
                 if (f.read(k, sizeof(k)) != sizeof(k)) break;
                 if (tr.sid) tr.sid->RestoreChips(k);
               }
-            if (f.read(&mark, 1) == 1 && mark == 'N')  // DREAM
-              for (auto& tr : tracks) if (!ReadDevice(f, tr.dream)) break;
+            bool dream_ok = false;
+            if (f.read(&mark, 1) == 1 && mark == 'N') {  // DREAM
+              dream_ok = true;
+              for (auto& tr : tracks) if (!ReadDevice(f, tr.dream)) { dream_ok = false; break; }
+            }
+            uint8_t qn = 0, q[32] = {};
+            if (dream_ok && f.read(&mark, 1) == 1 && mark == 'Q' && f.read(&qn, 1) == 1 && qn <= sizeof(q)
+                && f.read(q, qn) == qn && qn >= 8) {  // the MIDI setup
+              MidiSetup& m = midi_setup;
+              m.clock_in = q[0]; m.clock_out = q[1]; m.notes_in = q[2]; m.notes_in_ch = q[3];
+              m.notes_out = q[4]; m.thru = q[5]; m.dream_ch[0] = q[6]; m.dream_ch[1] = q[7];
+              m.Sanitize();
+              if (qn >= 9 && q[8] <= LAST_CURSOR) mod_cursor = int8_t(q[8]);
+            }
           }
         }
       }

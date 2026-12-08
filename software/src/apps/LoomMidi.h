@@ -47,6 +47,7 @@ struct MidiSetup {
   }
 };
 inline MidiSetup midi_setup;
+constexpr int MIDI_SETUP_ROWS = 8;  // CLOCK IN, CLOCK OUT, NOTES IN, NOTE CH, NOTES OUT, THRU, DREAM A, DREAM B
 
 // a channel message (note on / off, CC, pressure ...) to the ports:
 // status 0x80..0xE0 with the channel in its low 4 bits (0-15)
@@ -77,6 +78,17 @@ inline void MidiSongPosition(uint8_t ports, uint16_t sixteenths) {
   if (ports & MP_HOST) for (auto& h : usbHostMIDI) h.sendSongPosition(sixteenths);
   if ((ports & MP_DIN) && MIDI_Uses_Serial8) MIDI1.sendSongPosition(sixteenths);
 }
+
+// every note let go (All Notes Off, CC 123, on all 16 channels): when the
+// notes go somewhere else, the old place doesn't hold one forever
+inline void MidiAllNotesOff(uint8_t ports) {
+  if (!ports) return;
+  for (int c = 1; c <= 16; c++) MidiCC(ports, c, 123, 0);
+}
+
+// CLOCK OUT's ports changed (see the clock out in Loom.h): set by the app
+inline void (*midi_clock_ports_changed)(uint8_t was) = nullptr;
+inline void MidiClockPortsChanged(uint8_t was) { if (midi_clock_ports_changed) midi_clock_ports_changed(was); }
 
 // THRU: a message that came in on port `from` (one bit) goes out on the
 // other ports, if THRU takes that port; the jack is the exception: DIN in
