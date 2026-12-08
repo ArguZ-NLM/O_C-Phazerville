@@ -5594,8 +5594,11 @@ FLASHMEM void AppLoom::SaveFile() const {
   f.write("Q", 1);
   {
     const MidiSetup& m = midi_setup;
-    uint8_t q[9 + 4 * NUM_CV_OUTS] = {m.clock_in, m.clock_out, m.notes_in, m.notes_in_ch, m.notes_out, m.thru,
-                                      m.dream_ch[0], m.dream_ch[1], uint8_t(mod_cursor)};
+    // (the outputs' part ends with a 2: a test build, 35fab366, saved them
+    // without it, every one sending, before CHAN had OFF)
+    uint8_t q[9 + 4 * NUM_CV_OUTS + 1] = {m.clock_in, m.clock_out, m.notes_in, m.notes_in_ch, m.notes_out, m.thru,
+                                          m.dream_ch[0], m.dream_ch[1], uint8_t(mod_cursor)};
+    q[9 + 4 * NUM_CV_OUTS] = 2;
     for (int k = 0; k < NUM_CV_OUTS; k++) {  // ... and the MIDI outputs
       const MidiOutCfg& c = midi_out_cfg[k];
       q[9 + 4 * k] = c.src; q[10 + 4 * k] = c.chan; q[11 + 4 * k] = c.type; q[12 + 4 * k] = c.num;
@@ -5844,7 +5847,7 @@ FLASHMEM void AppLoom::LoadFile() {
               m.notes_out = q[4]; m.thru = q[5]; m.dream_ch[0] = q[6]; m.dream_ch[1] = q[7];
               m.Sanitize();
               if (qn >= 9 && q[8] <= LAST_CURSOR) mod_cursor = int8_t(q[8]);
-              if (qn >= 9 + 4 * NUM_CV_OUTS)  // the MIDI outputs
+              if (qn >= 9 + 4 * NUM_CV_OUTS + 1 && q[9 + 4 * NUM_CV_OUTS] == 2)  // the MIDI outputs (not 35fab366's)
                 for (int k = 0; k < NUM_CV_OUTS; k++) {
                   MidiOutCfg c = {q[9 + 4 * k], q[10 + 4 * k], q[11 + 4 * k], q[12 + 4 * k]};
                   if (c.src > MO_FOLLOW) c.src = MO_FOLLOW;
