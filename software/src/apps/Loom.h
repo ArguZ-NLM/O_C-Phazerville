@@ -208,9 +208,12 @@ namespace loom {
   constexpr int CLK_CURSOR = 2 * NUM_MODS;
   constexpr int NUM_CV_OUTS = 8;
   constexpr int OUT_CURSOR = CLK_CURSOR + 1;
-  // then the MIDI page (page 4): its setup screen (CLOCK IN / OUT, NOTES IN /
+  // then the 8 MIDI outputs A-H (page 4, mirroring the CV outputs)
+  constexpr int MOUT_CURSOR = OUT_CURSOR + NUM_CV_OUTS;
+  constexpr bool IsMoutCursor(int c) { return c >= MOUT_CURSOR && c < MOUT_CURSOR + NUM_CV_OUTS; }
+  // then the MIDI page (page 5): its setup screen (CLOCK IN / OUT, NOTES IN /
   // OUT, THRU, DREAM's channels), then the 32 MIDI maps M1-M32
-  constexpr int SETUP_CURSOR = OUT_CURSOR + NUM_CV_OUTS;
+  constexpr int SETUP_CURSOR = MOUT_CURSOR + NUM_CV_OUTS;
   constexpr int MIDI_CURSOR = SETUP_CURSOR + 1;
   constexpr int LAST_CURSOR = MIDI_CURSOR + MIDIMAP_MAX - 1;
   // (the files before the setup screen: M1 came right after the CV outputs)
@@ -224,6 +227,31 @@ namespace loom {
   // by default A-D = track L's MOD A-D, E-H = track R's
   uint8_t cv_out_src[NUM_CV_OUTS] = {OUT_L, OUT_L + 1, OUT_L + 2, OUT_L + 3, OUT_R, OUT_R + 1, OUT_R + 2, OUT_R + 3};
   uint8_t cv_out_bypass = 0;  // bit per output: 0 V, source kept
+  // the MIDI outputs A-H (page 4): each sends a source as notes or CC on its
+  // own channel (9-16 at first) to NOTES OUT's ports. SOURCE FOLLOW (at
+  // first) is whatever its CV output plays (DREAM's or SID's notes too),
+  // else off or a source as on the CV outputs. TYPE AUTO: notes when the
+  // source plays notes, a gate on the clock, CC for the rest; NOTE a new
+  // note on each new pitch; GATE note NUM while the source is high; CC
+  // controller NUM, 0-127
+  enum { MO_FOLLOW = OUT_SOURCES };
+  enum { MT_AUTO, MT_NOTE, MT_GATE, MT_CC, MT_TYPES };
+  struct MidiOutCfg { uint8_t src, chan, type, num; };
+  MidiOutCfg midi_out_cfg[NUM_CV_OUTS] = {
+    {MO_FOLLOW, 9, MT_AUTO, 1}, {MO_FOLLOW, 10, MT_AUTO, 1}, {MO_FOLLOW, 11, MT_AUTO, 1}, {MO_FOLLOW, 12, MT_AUTO, 1},
+    {MO_FOLLOW, 13, MT_AUTO, 1}, {MO_FOLLOW, 14, MT_AUTO, 1}, {MO_FOLLOW, 15, MT_AUTO, 1}, {MO_FOLLOW, 16, MT_AUTO, 1}};
+  constexpr MidiOutCfg MIDI_OUT_DEFAULT(int k) { return {MO_FOLLOW, uint8_t(9 + k), MT_AUTO, 1}; }
+  // what each one sends now (the main loop's, read by the screen)
+  struct MidiOutState {
+    int8_t note = -1;     // the note held, -1 none
+    uint8_t chan = 0;     // ... on that channel
+    uint8_t ports = 0;    // ... to those ports
+    uint8_t type = MT_CC; // what it sends now (AUTO worked out)
+    int8_t cc = -1;       // the last CC value sent
+    uint32_t cc_at = 0;   // ... when
+    float level = 0.0f;   // its source now, 0..1 (for the screen)
+  };
+  MidiOutState midi_out_state[NUM_CV_OUTS];
   constexpr uint8_t OUT_GROUP_START[3] = {OUT_L, OUT_R, OUT_SHARED};
   constexpr uint8_t OUT_GROUP_SIZE[3] = {4, 4, 5};
   inline int OutGroup(int s) { return s >= OUT_SHARED ? 2 : s >= OUT_R ? 1 : 0; }
@@ -234,6 +262,15 @@ namespace loom {
     else if (s >= OUT_R) snprintf(buf, n, long_name ? "track B MOD %c" : "B%c", 'A' + s - OUT_R);
     else if (s >= OUT_L) snprintf(buf, n, long_name ? "track A MOD %c" : "A%c", 'A' + s - OUT_L);
     else snprintf(buf, n, long_name ? "off" : "--");
+  }
+  FLASHMEM void FormatMidiOutSource(int k, int s, char* buf, size_t n, bool long_name) {
+    if (s == MO_FOLLOW) snprintf(buf, n, long_name ? "as CV out %c" : "CV", 'A' + k);
+    else FormatOutSource(s, buf, n, long_name);
+  }
+  FLASHMEM void FormatMidiOutNum(int type, int num, char* buf, size_t n) {
+    static const char* const names[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+    if (type == MT_CC) snprintf(buf, n, "CC %d", num);
+    else snprintf(buf, n, "%d %s%d", num, names[num % 12], num / 12 - 1);
   }
 
   bool audio_hw() { return I2S2_Audio_ADC && I2S2_Audio_DAC; }
@@ -298,6 +335,15 @@ private:
   int8_t map_field = -1;
   bool map_grab = false;
   bool maps_dirty = false;  // changed here: saved with the global settings on leaving the editor
+  // MIDI outputs page: the output's editor open (-1: not), its field under
+  // the cursor (SOURCE CHAN TYPE NUM), the field grabbed
+  int8_t mout_field = -1;
+  bool mout_grab = false;
+  void AdjustMidiOut(int k, int field, int dir);
+  void DrawMidiOutputs() const;
+  void MidiOutputs();
+  void MidiOutputsOff();
+  const loom::Modulator* ModForSource(int s) const;
   // MIDI setup screen: its row under the cursor (-1: not editing), grabbed
   int8_t setup_field = -1;
   bool setup_grab = false;
@@ -1869,6 +1915,7 @@ FLASHMEM void AppLoom::Suspend() {
   // (leaving LOOM: whatever followed its clock stops)
   if (loom::midi_clock_out.running) loom::midi_clock_out.Stop(loom::midi_clock_out.ports);
   loom::midi_clock_out.running = false;
+  MidiOutputsOff();
   // the Quadrants applets get all their grains back
   AudioEffectClouds::grain_limit = AudioEffectClouds::MAX_GRAINS;
   AudioEffectEcho::lite = AudioEffectResonator::lite = AudioEffectChime::lite = false;
@@ -2110,8 +2157,10 @@ FLASHMEM float AppLoom::OutLevel(int o) const {
 
 // the modulator an output plays (none: the clock, an empty slot)
 FLASHMEM const loom::Modulator* AppLoom::OutMod(int o) const {
+  return ModForSource(loom::cv_out_src[o]);
+}
+FLASHMEM const loom::Modulator* AppLoom::ModForSource(int s) const {
   using namespace loom;
-  const int s = cv_out_src[o];
   if (s < OUT_L || s >= OUT_CLOCK) return nullptr;
   // (a box taking another's output plays that one: gates, not notes)
   if (s >= OUT_SHARED) return BoxSource(0, NUM_MODS + s - OUT_SHARED);
@@ -2564,6 +2613,7 @@ FLASHMEM void AppLoom::MainLoop() {
     mod_timer = 0;
     ModulateAll();
     loom::midi_clock_out.Run();  // (CLOCK OUT: the clocks due by now)
+    MidiOutputs();               // (the MIDI outputs A-H)
     // leaving a PLAYER's page: its file's settings to the card (if changed)
     loom::PlayerDevice* on = view == DEVICE && !focus_mod && col == loom::SOURCE
         && loom::tracks[track].choice[loom::SOURCE] == 2 ? loom::tracks[track].player : nullptr;
@@ -3038,6 +3088,28 @@ FLASHMEM void AppLoom::OnButton(const UI::Event &event) {
     trig_mode = false;
     return;
   }
+  // MIDI outputs page: R push opens the output (then grabs a field), Y
+  // steps back, X leaves the MOD view
+  if (view == MODS && IsMoutCursor(mod_cursor)) {
+    if (event.type != UI::EVENT_BUTTON_PRESS) return;
+    switch (event.control) {
+      case OC::CONTROL_BUTTON_R:
+        if (mout_field < 0) { mout_field = 0; mout_grab = false; }
+        else mout_grab = !mout_grab;
+        break;
+      case OC::CONTROL_BUTTON_Y:
+        if (mout_grab) mout_grab = false;
+        else if (mout_field >= 0) mout_field = -1;
+        else view = CHAIN;
+        break;
+      case OC::CONTROL_BUTTON_X:
+        mout_field = -1; mout_grab = false;
+        if (back.on) BackToDevice(); else view = CHAIN;
+        break;
+      default: break;
+    }
+    return;
+  }
   // MIDI setup screen: R push opens it (then grabs a row), Y steps back,
   // X leaves the MOD view
   if (view == MODS && mod_cursor == SETUP_CURSOR) {
@@ -3257,6 +3329,13 @@ FLASHMEM void AppLoom::OnEncoder(const UI::Event &event) {
   }
   // a modulator's own page, or its type on the MODULATORS page: the one to offer next
   if (mod_cursor < CLK_CURSOR && ((view == DEVICE && focus_mod) || (view == MODS && left))) last_mod = mod_cursor;
+  if (view == MODS && IsMoutCursor(mod_cursor) && mout_field >= 0) {
+    // an output open: R moves through its fields; grabbed, it changes one
+    if (left) return;
+    if (!mout_grab) mout_field = int8_t(constrain(mout_field + dir, 0, 3));
+    else AdjustMidiOut(mod_cursor - MOUT_CURSOR, mout_field, dir);
+    return;
+  }
   if (view == MODS && mod_cursor == SETUP_CURSOR && setup_field >= 0) {
     // the setup screen open: R moves through the rows; grabbed, it changes one
     if (left) return;
@@ -4312,6 +4391,7 @@ FLASHMEM void AppLoom::DrawMods() const {
   using namespace loom;
   if (mod_cursor >= MIDI_CURSOR) { DrawMidiMaps(); return; }
   if (mod_cursor == SETUP_CURSOR) { DrawMidiSetup(); return; }
+  if (IsMoutCursor(mod_cursor)) { DrawMidiOutputs(); return; }
   if (mod_cursor >= OUT_CURSOR) { DrawOutputs(); return; }
   const int page = mod_cursor < NUM_MODS ? 0 : 1;
   if (linked && !page) DrawLinkLabel(1, 0);
@@ -4324,7 +4404,7 @@ FLASHMEM void AppLoom::DrawMods() const {
     gfxInvert(103, 0, 25, 8);
   } else {
     gfxPrint(110, 0, page + 1);
-    gfxPrint(116, 0, PSTR("/4"));
+    gfxPrint(116, 0, PSTR("/5"));
   }
   gfxLine(0, 9, 127, 9);
   constexpr int bw = 25;
@@ -4665,6 +4745,170 @@ FLASHMEM void AppLoom::DrawClockMark(int x, int y) {
 // page 3: the 8 CV outputs, each with its source and its voltage as a bar
 // page 4: the MIDI maps M1-M32 (the same ones Phazerville's Setup edits),
 // in use filled; R push opens one: channel, type, voice, range
+// the MIDI outputs A-H (see midi_out_cfg): each tick (main loop, about once
+// a ms, just after the modulators), what its source plays now, out as
+// notes (at once) or CC (on a change, at most every 20 ms: the jack is slow)
+FLASHMEM void AppLoom::MidiOutputs() {
+  using namespace loom;
+  const uint8_t ports = midi_setup.NotesOut();
+  const uint32_t ms = millis();
+  for (int k = 0; k < NUM_CV_OUTS; k++) {
+    const MidiOutCfg& c = midi_out_cfg[k];
+    MidiOutState& st = midi_out_state[k];
+    // the source: a pitch (semitones above C0, MIDI note 12), a level 0..1
+    // or nothing; the clock is a level that is a gate
+    enum { K_NONE, K_PITCH, K_LEVEL, K_CLOCK } kind = K_NONE;
+    float v = 0.0f;
+    int s = c.src;
+    if (s == MO_FOLLOW) {
+      s = (cv_out_bypass & (1 << k)) ? OUT_OFF : cv_out_src[k];
+      float cv = 0.0f;
+      const CvSource* cs = s != OUT_OFF ? OutSrc(k) : nullptr;
+      const int ck = cs ? cs->CvOut(k, cv) : CvSource::CV_NONE;
+      if (ck == CvSource::CV_PITCH) { kind = K_PITCH; v = cv; s = -1; }
+      else if (ck == CvSource::CV_LEVEL) { kind = K_LEVEL; v = constrain(cv, 0.0f, 1.0f); s = -1; }
+    }
+    if (s >= OUT_CLOCK) { kind = K_CLOCK; v = clock_running && tempo_clock->out < 0.5f ? 1.0f : 0.0f; }
+    else if (s >= OUT_L) {
+      const int t = s >= OUT_R && s < OUT_SHARED ? 1 : 0;
+      const int i = s >= OUT_SHARED ? NUM_MODS + s - OUT_SHARED : s >= OUT_R ? s - OUT_R : s - OUT_L;
+      const Modulator* m = ModForSource(s);
+      if (m && m->Pitched()) { kind = K_PITCH; v = constrain(tracks[t].mod_step[i], 0.0f, 1.0f) * 48.0f; }  // (4 octaves, no glide)
+      else { kind = K_LEVEL; v = constrain(tracks[t].mod_out[i], 0.0f, 1.0f); }
+    }
+    st.level = kind == K_PITCH ? constrain(v / 127.0f, 0.0f, 1.0f) : v;
+    // what it sends: AUTO works it out from the source
+    int type = c.type;
+    if (type == MT_AUTO) type = kind == K_PITCH ? MT_NOTE : kind == K_CLOCK ? MT_GATE : MT_CC;
+    if (kind == K_NONE) type = MT_NOTE;  // (nothing: no note, and no CC sent)
+    // the note it should hold now (-1 none)
+    int note = -1;
+    if (kind != K_NONE && type == MT_NOTE)
+      note = constrain(12 + int(lroundf(kind == K_PITCH ? v : v * 48.0f)), 0, 127);
+    else if (kind != K_NONE && type == MT_GATE && (kind == K_PITCH ? v > 0.0f : v > 0.5f))
+      note = c.num;
+    // a note held somewhere else now (another channel, ports, type) or
+    // another note: the old one lets go first
+    if (st.note >= 0 && (note != st.note || st.chan != c.chan || st.ports != ports)) {
+      MidiNoteOff(st.ports, st.chan, st.note);
+      st.note = -1;
+    }
+    if (note >= 0 && st.note < 0 && ports) {
+      MidiNoteOn(ports, c.chan, note, 100);
+      st.note = int8_t(note); st.chan = c.chan; st.ports = ports;
+    }
+    if (type != MT_CC) st.cc = -1;  // (a CC again later is sent afresh)
+    if (type == MT_CC && kind != K_NONE && ports) {
+      const int cc = constrain(int(lroundf((kind == K_PITCH ? v / 127.0f : v) * 127.0f)), 0, 127);
+      if (cc != st.cc && ms - st.cc_at >= 20) {
+        MidiCC(ports, c.chan, c.num, cc);
+        st.cc = int8_t(cc);
+        st.cc_at = ms;
+      }
+    }
+    st.type = uint8_t(type);
+  }
+}
+
+// every MIDI output's note let go (leaving LOOM)
+FLASHMEM void AppLoom::MidiOutputsOff() {
+  using namespace loom;
+  for (auto& st : midi_out_state) {
+    if (st.note >= 0) MidiNoteOff(st.ports, st.chan, st.note);
+    st.note = -1;
+    st.cc = -1;
+  }
+}
+
+FLASHMEM void AppLoom::AdjustMidiOut(int k, int field, int dir) {
+  using namespace loom;
+  MidiOutCfg& c = midi_out_cfg[k];
+  switch (field) {
+    case 0: {  // SOURCE: FOLLOW, off, then the CV outputs' sources in their order
+      auto pos = [](int s) { return s == MO_FOLLOW ? 0 : s + 1; };
+      auto at = [](int i) { return i == 0 ? int(MO_FOLLOW) : i - 1; };
+      c.src = uint8_t(at(constrain(pos(c.src) + dir, 0, int(OUT_SOURCES))));
+      break;
+    }
+    case 1: c.chan = uint8_t(constrain(c.chan + dir, 1, 16)); break;
+    case 2: c.type = uint8_t(constrain(c.type + dir, 0, MT_TYPES - 1)); break;
+    case 3: c.num = uint8_t(constrain(c.num + dir, 0, 127)); break;
+  }
+  dirty = true;
+}
+
+FLASHMEM void AppLoom::DrawMidiOutputs() const {
+  using namespace loom;
+  static const char* const TYPE_NAMES[MT_TYPES] = {"AUTO", "NOTE", "GATE", "CC"};
+  const int ko = mod_cursor - MOUT_CURSOR;
+  char buf[24];
+  if (mout_field >= 0) {
+    // one output's editor: four fields, R moves, R push grabs
+    const MidiOutCfg& c = midi_out_cfg[ko];
+    snprintf(buf, sizeof(buf), "MIDI OUT %c", 'A' + ko);
+    gfxPrint(1, 0, buf);
+    DrawClockMark(96, 1);
+    gfxPrint(110, 0, PSTR("4/5"));
+    gfxLine(0, 9, 127, 9);
+    static const char* const names[4] = {"SOURCE", "CHAN", "TYPE", "NUM"};
+    for (int f = 0; f < 4; f++) {
+      const int y = 12 + f * 9;
+      gfxPrint(2, y, names[f]);
+      switch (f) {
+        case 0: FormatMidiOutSource(ko, c.src, buf, sizeof(buf), true); break;
+        case 1: snprintf(buf, sizeof(buf), "%d", c.chan); break;
+        case 2: snprintf(buf, sizeof(buf), "%s", TYPE_NAMES[c.type]); break;
+        case 3: FormatMidiOutNum(c.type == MT_CC || (c.type == MT_AUTO && midi_out_state[ko].type == MT_CC) ? MT_CC : MT_GATE,
+                                 c.num, buf, sizeof(buf)); break;
+      }
+      gfxPrint(44, y, buf);
+      if (f == mout_field) {
+        gfxInvert(0, y - 1, 40, 9);
+        if (mout_grab) gfxInvert(42, y - 1, 6 * int(strlen(buf)) + 3, 9);
+      }
+    }
+    gfxPrint(0, 56, c.type == MT_AUTO ? PSTR("NUM: CC or gate note") : c.type == MT_NOTE ? PSTR("NUM: not used") : "");
+    return;
+  }
+  gfxPrint(1, 0, PSTR("MIDI OUTPUTS"));
+  DrawClockMark(96, 1);
+  gfxPrint(110, 0, PSTR("4/5"));
+  gfxLine(0, 9, 127, 9);
+  // eight boxes as the CV outputs': the letter and channel, then what it
+  // sends now: the note held, the gate, or the CC's value as a bar
+  constexpr int bw = 32, bh = 21;
+  static const char* const notes[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+  for (int k = 0; k < NUM_CV_OUTS; k++) {
+    const int x = (k % 4) * bw, y = 11 + (k / 4) * (bh + 1);
+    const MidiOutCfg& c = midi_out_cfg[k];
+    const MidiOutState& st = midi_out_state[k];
+    snprintf(buf, sizeof(buf), "%c", 'A' + k);
+    gfxPrint(x + 2, y + 2, buf);
+    snprintf(buf, sizeof(buf), "%d", c.chan);
+    gfxPrint(x + bw - 2 - 6 * int(strlen(buf)), y + 2, buf);
+    if (st.type == MT_CC) {
+      gfxFrame(x + 2, y + 12, bw - 5, 6);
+      const int fill = st.cc >= 0 ? int(st.cc / 127.0f * (bw - 7) + 0.5f) : 0;
+      if (fill > 0) gfxRect(x + 3, y + 13, fill, 4);
+    } else if (st.note >= 0) {
+      snprintf(buf, sizeof(buf), "%s%d", notes[st.note % 12], st.note / 12 - 1);
+      gfxPrint(x + 3, y + 11, buf);
+      if (st.type == MT_GATE) gfxRect(x + bw - 9, y + 12, 5, 5);
+    } else {
+      gfxPrint(x + 3, y + 11, "--");
+    }
+    if (MOUT_CURSOR + k == mod_cursor) gfxInvert(x + 1, y + 1, 9, 9);
+  }
+  // the one under the cursor, in words
+  const MidiOutCfg& c = midi_out_cfg[ko];
+  char src[16];
+  FormatMidiOutSource(ko, c.src, src, sizeof(src), false);
+  const int ty = c.type == MT_AUTO ? midi_out_state[ko].type : c.type;
+  if (ty == MT_CC) snprintf(buf, sizeof(buf), "%s ch%d CC%d%s", src, c.chan, c.num, c.type == MT_AUTO ? " A" : "");
+  else snprintf(buf, sizeof(buf), "%s ch%d %s%s", src, c.chan, TYPE_NAMES[ty], c.type == MT_AUTO ? " A" : "");
+  gfxPrint(0, 56, buf);
+}
+
 // the MIDI setup screen's rows (see LoomMidi.h's MidiSetup)
 PROGMEM static const char MIDI_SETUP_NAMES[loom::MIDI_SETUP_ROWS][10] = {
   "CLOCK IN", "CLOCK OUT", "NOTES IN", "NOTE CH", "NOTES OUT", "THRU", "DREAM A", "DREAM B"};
@@ -4695,7 +4939,7 @@ FLASHMEM void AppLoom::DrawMidiSetup() const {
   const MidiSetup& m = midi_setup;
   gfxPrint(1, 0, PSTR("MIDI SETUP"));
   DrawClockMark(96, 1);
-  gfxPrint(110, 0, PSTR("4/4"));
+  gfxPrint(110, 0, PSTR("5/5"));
   gfxLine(0, 9, 127, 9);
   constexpr int VISIBLE = 6;
   const int top = setup_field < VISIBLE ? 0 : setup_field - VISIBLE + 1;
@@ -4735,7 +4979,7 @@ FLASHMEM void AppLoom::DrawMidiMaps() const {
   if (map_field < 0) gfxPrint(1, 0, PSTR("MIDI MAPS"));
   else { snprintf(buf, sizeof(buf), "MIDI MAP M%d", m + 1); gfxPrint(1, 0, buf); }
   DrawClockMark(96, 1);
-  gfxPrint(110, 0, PSTR("4/4"));
+  gfxPrint(110, 0, PSTR("5/5"));
   gfxLine(0, 9, 127, 9);
   auto type_name = [&](char* b, size_t n) {
     if (map.learning()) snprintf(b, n, "LEARN...");
@@ -4788,7 +5032,7 @@ FLASHMEM void AppLoom::DrawOutputs() const {
   using namespace loom;
   gfxPrint(1, 0, PSTR("CV OUTPUTS"));
   DrawClockMark(96, 1);
-  gfxPrint(110, 0, PSTR("3/4"));
+  gfxPrint(110, 0, PSTR("3/5"));
   gfxLine(0, 9, 127, 9);
   constexpr int bw = 32, bh = 21;
   for (int o = 0; o < NUM_CV_OUTS; o++) {
@@ -5345,8 +5589,12 @@ FLASHMEM void AppLoom::SaveFile() const {
   f.write("Q", 1);
   {
     const MidiSetup& m = midi_setup;
-    const uint8_t q[] = {m.clock_in, m.clock_out, m.notes_in, m.notes_in_ch, m.notes_out, m.thru,
-                         m.dream_ch[0], m.dream_ch[1], uint8_t(mod_cursor)};
+    uint8_t q[9 + 4 * NUM_CV_OUTS] = {m.clock_in, m.clock_out, m.notes_in, m.notes_in_ch, m.notes_out, m.thru,
+                                      m.dream_ch[0], m.dream_ch[1], uint8_t(mod_cursor)};
+    for (int k = 0; k < NUM_CV_OUTS; k++) {  // ... and the MIDI outputs
+      const MidiOutCfg& c = midi_out_cfg[k];
+      q[9 + 4 * k] = c.src; q[10 + 4 * k] = c.chan; q[11 + 4 * k] = c.type; q[12 + 4 * k] = c.num;
+    }
     const uint8_t n = sizeof(q);
     f.write(&n, 1);
     f.write(q, n);
@@ -5395,6 +5643,7 @@ FLASHMEM void AppLoom::LoadFile() {
   thread_spool_in = 0;
   using namespace loom;
   midi_setup = MidiSetup();  // (a file without one: the defaults)
+  for (int k = 0; k < NUM_CV_OUTS; k++) midi_out_cfg[k] = MIDI_OUT_DEFAULT(k);
   for (auto& tr : tracks)
     if (tr.inst[ECHO][1]) static_cast<EchoDevice*>(tr.inst[ECHO][1])->SetOff(0);
   File f = PhzConfig::myfs.open(SAVE_FILE, FILE_READ);
@@ -5582,7 +5831,7 @@ FLASHMEM void AppLoom::LoadFile() {
               dream_ok = true;
               for (auto& tr : tracks) if (!ReadDevice(f, tr.dream)) { dream_ok = false; break; }
             }
-            uint8_t qn = 0, q[32] = {};
+            uint8_t qn = 0, q[96] = {};
             if (dream_ok && f.read(&mark, 1) == 1 && mark == 'Q' && f.read(&qn, 1) == 1 && qn <= sizeof(q)
                 && f.read(q, qn) == qn && qn >= 8) {  // the MIDI setup
               MidiSetup& m = midi_setup;
@@ -5590,6 +5839,15 @@ FLASHMEM void AppLoom::LoadFile() {
               m.notes_out = q[4]; m.thru = q[5]; m.dream_ch[0] = q[6]; m.dream_ch[1] = q[7];
               m.Sanitize();
               if (qn >= 9 && q[8] <= LAST_CURSOR) mod_cursor = int8_t(q[8]);
+              if (qn >= 9 + 4 * NUM_CV_OUTS)  // the MIDI outputs
+                for (int k = 0; k < NUM_CV_OUTS; k++) {
+                  MidiOutCfg c = {q[9 + 4 * k], q[10 + 4 * k], q[11 + 4 * k], q[12 + 4 * k]};
+                  if (c.src > MO_FOLLOW) c.src = MO_FOLLOW;
+                  if (c.chan < 1 || c.chan > 16) c.chan = uint8_t(9 + k);
+                  if (c.type >= MT_TYPES) c.type = MT_AUTO;
+                  if (c.num > 127) c.num = 1;
+                  midi_out_cfg[k] = c;
+                }
             }
           }
         }
