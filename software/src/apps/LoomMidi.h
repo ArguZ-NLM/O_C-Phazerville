@@ -86,10 +86,6 @@ inline void MidiAllNotesOff(uint8_t ports) {
   for (int c = 1; c <= 16; c++) MidiCC(ports, c, 123, 0);
 }
 
-// CLOCK OUT's ports changed (see the clock out in Loom.h): set by the app
-inline void (*midi_clock_ports_changed)(uint8_t was) = nullptr;
-inline void MidiClockPortsChanged(uint8_t was) { if (midi_clock_ports_changed) midi_clock_ports_changed(was); }
-
 // THRU: a message that came in on port `from` (one bit) goes out on the
 // other ports, if THRU takes that port; the jack is the exception: DIN in
 // goes to DIN out as well (a MIDI thru, as the jack pair always had). The

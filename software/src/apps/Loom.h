@@ -1807,7 +1807,68 @@ FLASHMEM void AppLoom::Resume() {
   stats_timer = 0;
 }
 
+// CLOCK OUT: LOOM's clock as MIDI clock (24 a beat) to the ports CLOCK OUT
+// names, only while it runs: Start when it starts from the top, Song
+// Position + Continue when it goes on from elsewhere, Stop when it stops.
+// Sent from the main loop just after the clock moves (about once a ms; the
+// interrupt is no place for usbMIDI, see DREAM's SendMidi), so a clock is
+// at most a loop late. Following MIDI clock itself, LOOM passes the clock it
+// follows on instead (LoomReadMIDI), never back to the port it came from
+namespace loom {
+struct MidiClockOut {
+  bool running = false;   // Start / Continue sent, no Stop since
+  int64_t sent = 0;       // clocks sent since the top (24 a beat)
+  uint8_t ports = 0;      // where they went
+  uint8_t starts = 0;     // clock_starts when it was last seen
+  static double Pos() { return double(clock_beat_n) + double(clock_beat_ph); }  // in beats
+  static int64_t Due(double pos) { return int64_t(floor(pos * 24.0 + 1e-6)) + 1; }  // clocks due by then, the downbeat's too
+  void Begin(uint8_t to, double pos) {
+    if (!to) return;
+    if (pos < 1.0 / 48.0) {  // (at the top: Start, its first clock the downbeat)
+      MidiRealTime(to, 0xFA);
+      sent = 0;
+    } else {                 // (elsewhere: from the 16th it is in)
+      const uint16_t spp = uint16_t(std::min(16383.0, floor(pos * 4.0)));
+      MidiSongPosition(to, spp);
+      MidiRealTime(to, 0xFB);
+      sent = int64_t(spp) * 6;
+    }
+  }
+  void Stop(uint8_t to) { if (to) MidiRealTime(to, 0xFC); }
+  void Run() {
+    const uint8_t to = midi_setup.ClockOut();
+    const bool own = tempo_clock && !tempo_clock->midi();  // (following MIDI: passed on in LoomReadMIDI)
+    const bool restarted = starts != clock_starts;
+    starts = clock_starts;
+    if (!own || !clock_running || !to) {
+      if (running) Stop(ports);
+      running = false;
+      return;
+    }
+    const double pos = Pos();
+    if (!running) {
+      ports = to;
+      Begin(ports, pos);
+      running = true;
+    } else if (to != ports || restarted || Due(pos) < sent || Due(pos) - sent > 48) {
+      // CLOCK OUT changed, restarted, or the clock jumped (back, or more
+      // than two beats on): every receiver told where it is now, rather
+      // than sent a burst (or nothing to the new port)
+      Stop(ports);
+      ports = to;
+      Begin(ports, pos);
+    }
+    const int64_t due = Due(pos);
+    while (sent < due) { MidiRealTime(ports, 0xF8); sent++; }
+  }
+};
+inline MidiClockOut midi_clock_out;
+}  // namespace loom
+
 FLASHMEM void AppLoom::Suspend() {
+  // (leaving LOOM: whatever followed its clock stops)
+  if (loom::midi_clock_out.running) loom::midi_clock_out.Stop(loom::midi_clock_out.ports);
+  loom::midi_clock_out.running = false;
   // the Quadrants applets get all their grains back
   AudioEffectClouds::grain_limit = AudioEffectClouds::MAX_GRAINS;
   AudioEffectEcho::lite = AudioEffectResonator::lite = AudioEffectChime::lite = false;
@@ -1850,6 +1911,12 @@ FLASHMEM static void LoomReadMIDI(T& device, uint8_t port) {
     const bool clock_msg = msg.message == midi::Clock || msg.message == midi::Start || msg.message == midi::Continue
       || msg.message == midi::Stop || msg.message == midi::SongPosition;
     if (clock_msg && !(midi_setup.ClockIn() & port)) continue;  // (another port's clock: not followed)
+    if (clock_msg && loom::tempo_clock && loom::tempo_clock->midi()) {
+      // the clock followed, passed on to CLOCK OUT's other ports (as it came)
+      const uint8_t to = uint8_t(midi_setup.ClockOut() & ~port);
+      if (msg.message == midi::SongPosition) loom::MidiSongPosition(to, uint16_t(msg.data1 | (msg.data2 << 7)));
+      else if (to) loom::MidiRealTime(to, uint8_t(msg.message));
+    }
     loom::MidiThru(port, msg.message, msg.channel, msg.data1, msg.data2);
     const bool note_msg = msg.message == midi::NoteOn || msg.message == midi::NoteOff
       || msg.message == midi::AfterTouchChannel || msg.message == midi::AfterTouchPoly;
@@ -2496,6 +2563,7 @@ FLASHMEM void AppLoom::MainLoop() {
   if (active && mod_timer >= 1000) { // follow the sources about once per ms
     mod_timer = 0;
     ModulateAll();
+    loom::midi_clock_out.Run();  // (CLOCK OUT: the clocks due by now)
     // leaving a PLAYER's page: its file's settings to the card (if changed)
     loom::PlayerDevice* on = view == DEVICE && !focus_mod && col == loom::SOURCE
         && loom::tracks[track].choice[loom::SOURCE] == 2 ? loom::tracks[track].player : nullptr;
@@ -4619,7 +4687,6 @@ FLASHMEM void AppLoom::AdjustMidiSetup(int field, int dir) {
   // notes going somewhere else now: the old place lets go of every note
   if (m.notes_out != was.notes_out || m.dream_ch[0] != was.dream_ch[0] || m.dream_ch[1] != was.dream_ch[1])
     MidiAllNotesOff(was.NotesOut());
-  if (m.clock_out != was.clock_out) MidiClockPortsChanged(was.ClockOut());
   dirty = true;
 }
 
