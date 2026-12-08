@@ -66,6 +66,7 @@
 #include "../AudioIO.h"
 #include "../OC_gpio.h"
 #include "../HSMIDI.h"
+#include "LoomMidi.h"
 #include "../PhzConfig.h"
 #include <new>
 #include <malloc.h>  // (mallinfo: RAM2 freed inside the heap)
@@ -1824,27 +1825,40 @@ FLASHMEM void AppLoom::Suspend() {
 }
 
 // MIDI is normally read by Quadrants; while Loom runs it feeds the same
-// shared MIDI maps itself (no thru, no SysEx, no program changes)
+// shared MIDI maps itself (no SysEx, no program changes). `port` is where it
+// came in (MP_USB, MP_HOST, MP_DIN): the MIDI page's CLOCK IN takes the
+// clock and the transport only from its ports, NOTES IN the notes and the
+// pressure only from its ports (and channel) for LOOM's instruments (the
+// maps keep their own channel, from any port), THRU passes the rest on
 template <typename T>
-FLASHMEM static void LoomReadMIDI(T& device) {
+FLASHMEM static void LoomReadMIDI(T& device, uint8_t port) {
+  using loom::midi_setup;
   for (int n = 0; n < 32 && device.read(); n++) {
     const HS::MIDIMessage msg = {
       device.getChannel(), device.getType(), device.getData1(), device.getData2()
     };
     if (msg.message == midi::SystemExclusive || msg.message == midi::ProgramChange) continue;
+    const bool clock_msg = msg.message == midi::Clock || msg.message == midi::Start || msg.message == midi::Continue
+      || msg.message == midi::Stop || msg.message == midi::SongPosition;
+    if (clock_msg && !(midi_setup.ClockIn() & port)) continue;  // (another port's clock: not followed)
+    loom::MidiThru(port, msg.message, msg.channel, msg.data1, msg.data2);
+    const bool note_msg = msg.message == midi::NoteOn || msg.message == midi::NoteOff
+      || msg.message == midi::AfterTouchChannel || msg.message == midi::AfterTouchPoly;
+    const bool notes_ok = !note_msg || ((midi_setup.NotesIn() & port)
+      && (!midi_setup.notes_in_ch || msg.channel == midi_setup.notes_in_ch));
     // USB 'J' shows them: all but the system ones, and of those Start,
     // Continue, Stop, Song Position (not the 24-a-beat clocks)
     if ((msg.message >> 4) != 0xF || msg.message == midi::Start || msg.message == midi::Continue
         || msg.message == midi::Stop || msg.message == midi::SongPosition)
       loom::midi_log[loom::midi_log_n++ % loom::MIDI_LOG] = {millis(), uint8_t(msg.message), uint8_t(msg.channel), msg.data1, msg.data2};
     if (msg.message == midi::Clock) { loom::midi_clocks++; loom::midi_clock_us = micros(); }
-    if (msg.message == midi::NoteOn && msg.data2 > 0) {
+    if (msg.message == midi::NoteOn && msg.data2 > 0 && notes_ok) {
       loom::NoteIn(msg.channel, msg.data1);
       loom::poly_at[msg.data1 & 127] = 0;  // the key's pressure starts over
     }
-    if (msg.message == midi::AfterTouchChannel) { loom::chan_at = msg.data1; loom::at_seen++; }
-    if (msg.message == midi::AfterTouchPoly) { loom::poly_at[msg.data1 & 127] = msg.data2; loom::at_seen++; }
-    if (msg.message == midi::NoteOn || msg.message == midi::NoteOff)  // (note on at 0: off)
+    if (msg.message == midi::AfterTouchChannel && notes_ok) { loom::chan_at = msg.data1; loom::at_seen++; }
+    if (msg.message == midi::AfterTouchPoly && notes_ok) { loom::poly_at[msg.data1 & 127] = msg.data2; loom::at_seen++; }
+    if ((msg.message == midi::NoteOn || msg.message == midi::NoteOff) && notes_ok)  // (note on at 0: off)
       loom::NoteEvent(msg.channel, msg.data1, msg.message == midi::NoteOn ? msg.data2 : 0);
     if (loom::tempo_clock && loom::tempo_clock->midi()) {
       // (Sascha's clock, 2026-11-08: play after a stop sends Song Position
@@ -1868,10 +1882,13 @@ FLASHMEM static void LoomReadMIDI(T& device) {
 }
 
 FLASHMEM void AppLoom::ReadMIDI() {
-  LoomReadMIDI(usbMIDI);
-  LoomReadMIDI(usbHostMIDI[0]);
-  LoomReadMIDI(usbHostMIDI[1]);
-  LoomReadMIDI(MIDI1);
+  // (the MIDI library echoes the jack's input to its output by itself:
+  // off, LOOM's THRU decides; set each time, another app may turn it on)
+  MIDI1.turnThruOff();
+  LoomReadMIDI(usbMIDI, loom::MP_USB);
+  LoomReadMIDI(usbHostMIDI[0], loom::MP_HOST);
+  LoomReadMIDI(usbHostMIDI[1], loom::MP_HOST);
+  LoomReadMIDI(MIDI1, loom::MP_DIN);
 }
 
 // point the setting at a free MIDI map (or its current one) and let the next
@@ -4396,20 +4413,9 @@ FLASHMEM void AppLoom::WriteTestOutputs() {
 // C1 (A) .. C8 (H). Leaving the page lets every note go (no send_now: see
 // DREAM's SendMidi)
 FLASHMEM void AppLoom::SendTestMidi() {
+  // (every port, whatever NOTES OUT says: it checks the jacks)
   auto send = [](uint8_t kind, uint8_t d1, uint8_t d2, uint8_t ch) {
-    if (kind == 0x90) {
-      usbMIDI.sendNoteOn(d1, d2, ch);
-      for (auto& h : usbHostMIDI) h.sendNoteOn(d1, d2, ch);
-      if (MIDI_Uses_Serial8) MIDI1.sendNoteOn(d1, d2, ch);
-    } else if (kind == 0x80) {
-      usbMIDI.sendNoteOff(d1, d2, ch);
-      for (auto& h : usbHostMIDI) h.sendNoteOff(d1, d2, ch);
-      if (MIDI_Uses_Serial8) MIDI1.sendNoteOff(d1, d2, ch);
-    } else {
-      usbMIDI.sendControlChange(d1, d2, ch);
-      for (auto& h : usbHostMIDI) h.sendControlChange(d1, d2, ch);
-      if (MIDI_Uses_Serial8) MIDI1.sendControlChange(d1, d2, ch);
-    }
+    loom::MidiSend(loom::MP_ALL, uint8_t(kind | (ch - 1)), d1, d2);
   };
   if (!test_page || !active) {
     if (!test_midi_on) return;

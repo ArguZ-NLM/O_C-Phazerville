@@ -997,24 +997,13 @@ FLASHMEM void DreamDevice::Run() {
   }
 }
 
-// MIDI out (OUT's MIDI): the engine's notes, its four layers on channels 1-4
-// (A) or 5-8 (B), to USB both ways and the MIDI jack (Serial8, when the
-// board has one; Sascha 2026-12-08: nothing came out of the jack before)
-static void DreamMidiSend(uint8_t st, uint8_t d1, uint8_t d2) {
-  const uint8_t kind = st & 0xF0, ch = (st & 15) + 1;
-  if (kind == 0x90) {
-    usbMIDI.sendNoteOn(d1, d2, ch);
-    for (auto& h : usbHostMIDI) h.sendNoteOn(d1, d2, ch);
-    if (MIDI_Uses_Serial8) MIDI1.sendNoteOn(d1, d2, ch);
-  } else if (kind == 0x80) {
-    usbMIDI.sendNoteOff(d1, d2, ch);
-    for (auto& h : usbHostMIDI) h.sendNoteOff(d1, d2, ch);
-    if (MIDI_Uses_Serial8) MIDI1.sendNoteOff(d1, d2, ch);
-  } else if (kind == 0xB0) {
-    usbMIDI.sendControlChange(d1, d2, ch);
-    for (auto& h : usbHostMIDI) h.sendControlChange(d1, d2, ch);
-    if (MIDI_Uses_Serial8) MIDI1.sendControlChange(d1, d2, ch);
-  }
+// MIDI out (OUT's MIDI): the engine's notes, its four layers (Drone,
+// Sequence, Lead, Sequence 2: 0-3 in st's channel) on four channels from
+// the MIDI page's DREAM A / B channel (1 and 5 at first), to the ports
+// NOTES OUT names (all three at first: USB, HOST, DIN)
+static void DreamMidiSend(int track, uint8_t st, uint8_t d1, uint8_t d2) {
+  const int ch = (loom::midi_setup.dream_ch[track ? 1 : 0] - 1 + (st & 3)) & 15;
+  loom::MidiSend(loom::midi_setup.NotesOut(), uint8_t((st & 0xF0) | ch), d1, d2);
 }
 
 FLASHMEM void DreamDevice::SendMidi() {
@@ -1028,13 +1017,13 @@ FLASHMEM void DreamDevice::SendMidi() {
   // DREAM's MIDI out streaming to the Mac, Sascha 2026-11-11)
   while (q.tail != q.head) {
     const uint8_t* m = q.m[q.tail % DreamMidiQ::N];
-    if (on) DreamMidiSend(uint8_t(m[0] + (track ? 4 : 0)), m[1], m[2]);
+    if (on) DreamMidiSend(track, m[0], m[1], m[2]);
     q.tail = uint8_t(q.tail + 1);
   }
 }
 
 FLASHMEM void DreamDevice::MidiAllOff() {
-  for (int c = 0; c < 4; c++) DreamMidiSend(uint8_t(0xB0 + c + (track ? 4 : 0)), 123, 0);  // (no send_now: see SendMidi)
+  for (int c = 0; c < 4; c++) DreamMidiSend(track, uint8_t(0xB0 + c), 123, 0);  // (no send_now: see SendMidi)
 }
 
 // the engine renders a block (24-bit stereo in int32) at LEVEL; it sheds
