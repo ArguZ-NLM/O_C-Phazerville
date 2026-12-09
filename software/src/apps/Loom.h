@@ -2693,6 +2693,11 @@ FLASHMEM void AppLoom::MainLoop() {
   loom::view_frames = 0;
   Serial.printf("  MIDI: notes %lu, aftertouch %lu (channel now %d)\n", (unsigned long)loom::note_ev_n,
                 (unsigned long)loom::at_seen, int(loom::chan_at));
+  {  // the LOOP GUARD: each port's echo score and whether it is looped; the clock's port
+    const auto& g = loom::midi_loop;
+    Serial.printf("  MIDI LOOP: USB %d%s HOST %d%s DIN %d%s, clock in from %d\n", g.score[0], g.looped[0] ? " LOOPED" : "",
+                  g.score[1], g.looped[1] ? " LOOPED" : "", g.score[2], g.looped[2] ? " LOOPED" : "", int(loom::midi_clock_port));
+  }
   loop_gap_max = 0;
   for (int t = 0; t < loom::NUM_TRACKS; t++)  // SPOOL's memory: the loop, or the small buffer
     if (loom::tracks[t].reel && loom::tracks[t].choice[loom::SOURCE] == 1)
