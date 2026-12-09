@@ -349,6 +349,8 @@ private:
   int8_t setup_field = -1;
   bool setup_grab = false;
   void AdjustMidiSetup(int field, int dir);
+  int MidiPresetNow() const;          // the PRESET the setup matches (PRESET_CUSTOM: none)
+  void ApplyMidiPreset(int preset);
   void DrawMidiSetup() const;
   bool edit_mode = false; // the mode was just changed: show its name
   mutable elapsedMillis mode_shown;
@@ -4916,7 +4918,7 @@ FLASHMEM void AppLoom::DrawMidiOutputs() const {
 
 // the MIDI setup screen's rows (see LoomMidi.h's MidiSetup)
 PROGMEM static const char MIDI_SETUP_NAMES[loom::MIDI_SETUP_ROWS][10] = {
-  "CLOCK IN", "CLOCK OUT", "NOTES IN", "NOTE CH", "NOTES OUT", "THRU", "DREAM A", "DREAM B"};
+  "PRESET", "CLOCK IN", "CLOCK OUT", "NOTES IN", "NOTE CH", "NOTES OUT", "THRU", "DREAM A", "DREAM B"};
 
 FLASHMEM void AppLoom::AdjustMidiSetup(int field, int dir) {
   using namespace loom;
@@ -4924,18 +4926,68 @@ FLASHMEM void AppLoom::AdjustMidiSetup(int field, int dir) {
   const MidiSetup was = m;
   auto step = [dir](uint8_t& v, int lo, int hi) { v = uint8_t(constrain(int(v) + dir, lo, hi)); };
   switch (field) {
-    case 0: step(m.clock_in, 1, 4); break;
-    case 1: step(m.clock_out, 0, 4); break;
-    case 2: step(m.notes_in, 1, 4); break;
-    case 3: step(m.notes_in_ch, 0, 16); break;
-    case 4: step(m.notes_out, 0, 4); break;
-    case 5: step(m.thru, 0, 4); break;
-    case 6: step(m.dream_ch[0], 1, 13); break;
-    case 7: step(m.dream_ch[1], 1, 13); break;
+    case 0: {  // PRESET: the next one applied at once (from CUSTOM: OFF or ALL)
+      const int now = MidiPresetNow();
+      const int to = now == PRESET_CUSTOM ? (dir > 0 ? PRESET_OFF : PRESET_ALL) : constrain(now + dir, 0, PRESETS - 1);
+      if (to != now) ApplyMidiPreset(to);
+      return;
+    }
+    case 1: m.clock_in = StepPort(m.clock_in, dir, true); break;
+    case 2: m.clock_out = StepPort(m.clock_out, dir, false); break;
+    case 3: m.notes_in = StepPort(m.notes_in, dir, true); break;
+    case 4: step(m.notes_in_ch, 0, 16); break;
+    case 5: m.notes_out = StepPort(m.notes_out, dir, false); break;
+    case 6: m.thru = StepPort(m.thru, dir, false); break;
+    case 7: step(m.dream_ch[0], 1, 13); break;
+    case 8: step(m.dream_ch[1], 1, 13); break;
   }
   // notes going somewhere else now: the old place lets go of every note
   if (m.notes_out != was.notes_out || m.dream_ch[0] != was.dream_ch[0] || m.dream_ch[1] != was.dream_ch[1])
     MidiAllNotesOff(was.NotesOut());
+  dirty = true;
+}
+
+// the preset's MIDI output k (see LoomMidi.h's MIDI_PRESETS)
+static loom::MidiOutCfg PresetOut(int preset, int k) {
+  const int c0 = loom::MIDI_PRESETS[preset].out_ch0;
+  loom::MidiOutCfg c = loom::MIDI_OUT_DEFAULT(k);
+  c.chan = uint8_t(c0 ? c0 + k : 0);
+  return c;
+}
+
+FLASHMEM int AppLoom::MidiPresetNow() const {
+  using namespace loom;
+  const MidiSetup& m = midi_setup;
+  for (int p = 0; p < PRESETS; p++) {
+    const MidiPreset& r = MIDI_PRESETS[p];
+    bool same = m.clock_out == r.clock_out && m.notes_out == r.notes_out && m.thru == PI_OFF
+                && m.dream_ch[0] == 1 && m.dream_ch[1] == 5;
+    for (int k = 0; same && k < NUM_CV_OUTS; k++) {
+      const MidiOutCfg a = midi_out_cfg[k], b = PresetOut(p, k);
+      same = a.src == b.src && a.chan == b.chan && a.type == b.type && a.num == b.num;
+    }
+    if (same) return p;
+  }
+  return PRESET_CUSTOM;
+}
+
+FLASHMEM void AppLoom::ApplyMidiPreset(int preset) {
+  using namespace loom;
+  MidiSetup& m = midi_setup;
+  MidiAllNotesOff(m.NotesOut());  // (the old place lets go of every note; the outputs and clock follow by themselves)
+  const MidiPreset& r = MIDI_PRESETS[preset];
+  m.clock_out = r.clock_out;
+  m.notes_out = r.notes_out;
+  m.thru = PI_OFF;
+  m.dream_ch[0] = 1;
+  m.dream_ch[1] = 5;
+  for (int k = 0; k < NUM_CV_OUTS; k++) midi_out_cfg[k] = PresetOut(preset, k);
+  if (preset != PRESET_OFF)  // DREAM's notes out on MIDI too (OFF -> MIDI, CV -> CV+MI)
+    for (auto& tr : tracks)
+      if (tr.dream && !(tr.dream->val[DreamBase::CV] & 2)) {
+        tr.dream->val[DreamBase::CV] = int16_t(tr.dream->val[DreamBase::CV] | 2);
+        tr.dream->ApplyAll();
+      }
   dirty = true;
 }
 
@@ -4953,14 +5005,15 @@ FLASHMEM void AppLoom::DrawMidiSetup() const {
     const int y = 12 + (r - top) * 9;
     gfxPrint(2, y, MIDI_SETUP_NAMES[r]);
     switch (r) {
-      case 0: snprintf(buf, sizeof(buf), "%s", MIDI_PORT_NAMES[m.clock_in]); break;
-      case 1: snprintf(buf, sizeof(buf), "%s", MIDI_PORT_NAMES[m.clock_out]); break;
-      case 2: snprintf(buf, sizeof(buf), "%s", MIDI_PORT_NAMES[m.notes_in]); break;
-      case 3: if (m.notes_in_ch) snprintf(buf, sizeof(buf), "%d", m.notes_in_ch); else snprintf(buf, sizeof(buf), "OMNI"); break;
-      case 4: snprintf(buf, sizeof(buf), "%s", MIDI_PORT_NAMES[m.notes_out]); break;
-      case 5: snprintf(buf, sizeof(buf), "%s", MIDI_PORT_NAMES[m.thru]); break;
-      case 6: case 7: {
-        const int c = m.dream_ch[r - 6];
+      case 0: snprintf(buf, sizeof(buf), "%s", MIDI_PRESET_NAMES[MidiPresetNow()]); break;
+      case 1: snprintf(buf, sizeof(buf), "%s", MIDI_PORT_NAMES[m.clock_in]); break;
+      case 2: snprintf(buf, sizeof(buf), "%s", MIDI_PORT_NAMES[m.clock_out]); break;
+      case 3: snprintf(buf, sizeof(buf), "%s", MIDI_PORT_NAMES[m.notes_in]); break;
+      case 4: if (m.notes_in_ch) snprintf(buf, sizeof(buf), "%d", m.notes_in_ch); else snprintf(buf, sizeof(buf), "OMNI"); break;
+      case 5: snprintf(buf, sizeof(buf), "%s", MIDI_PORT_NAMES[m.notes_out]); break;
+      case 6: snprintf(buf, sizeof(buf), "%s", MIDI_PORT_NAMES[m.thru]); break;
+      case 7: case 8: {
+        const int c = m.dream_ch[r - 7];
         snprintf(buf, sizeof(buf), "%d-%d", c, c + 3);
         break;
       }

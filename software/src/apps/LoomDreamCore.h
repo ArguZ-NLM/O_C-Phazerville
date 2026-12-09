@@ -1000,7 +1000,7 @@ FLASHMEM void DreamDevice::Run() {
 // MIDI out (OUT's MIDI): the engine's notes, its four layers (Drone,
 // Sequence, Lead, Sequence 2: 0-3 in st's channel) on four channels from
 // the MIDI page's DREAM A / B channel (1 and 5 at first), to the ports
-// NOTES OUT names (all three at first: USB, HOST, DIN)
+// NOTES OUT names (OFF at first: the setup screen's PRESET sets it)
 static void DreamMidiSend(int track, uint8_t st, uint8_t d1, uint8_t d2) {
   const int ch = (loom::midi_setup.dream_ch[track ? 1 : 0] - 1 + (st & 3)) & 15;
   loom::MidiSend(loom::midi_setup.NotesOut(), uint8_t((st & 0xF0) | ch), d1, d2);
