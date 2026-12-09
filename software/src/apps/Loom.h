@@ -242,6 +242,8 @@ namespace loom {
     {MO_FOLLOW, 0, MT_AUTO, 1}, {MO_FOLLOW, 0, MT_AUTO, 1}, {MO_FOLLOW, 0, MT_AUTO, 1}, {MO_FOLLOW, 0, MT_AUTO, 1},
     {MO_FOLLOW, 0, MT_AUTO, 1}, {MO_FOLLOW, 0, MT_AUTO, 1}, {MO_FOLLOW, 0, MT_AUTO, 1}, {MO_FOLLOW, 0, MT_AUTO, 1}};
   constexpr MidiOutCfg MIDI_OUT_DEFAULT(int) { return {MO_FOLLOW, 0, MT_AUTO, 1}; }
+  // the kept CUSTOM setup in the save file: valid, 5 setup bytes, the outputs, DREAM's 2 OUTs
+  constexpr int MIDI_CUSTOM_BYTES = 1 + 5 + 4 * NUM_CV_OUTS + 2;
   // what each one sends now (the main loop's, read by the screen)
   struct MidiOutState {
     int8_t note = -1;     // the note held, -1 none
@@ -351,6 +353,17 @@ private:
   void AdjustMidiSetup(int field, int dir);
   int MidiPresetNow() const;          // the PRESET the setup matches (PRESET_CUSTOM: none)
   void ApplyMidiPreset(int preset);
+  // the hand-made setup a PRESET replaced, kept (and saved) so turning
+  // PRESET back to CUSTOM brings all of it back (Sascha 2026-12-09: half an
+  // hour's setting up must never go away by turning a knob)
+  struct MidiCustom {
+    bool valid = false;
+    loom::MidiSetup setup;
+    loom::MidiOutCfg out[loom::NUM_CV_OUTS];
+    int16_t dream_out[2] = {1, 1};  // DREAM's OUT on each track
+  } midi_custom;
+  void KeepMidiCustom();
+  void RestoreMidiCustom();
   void DrawMidiSetup() const;
   bool edit_mode = false; // the mode was just changed: show its name
   mutable elapsedMillis mode_shown;
@@ -4926,10 +4939,15 @@ FLASHMEM void AppLoom::AdjustMidiSetup(int field, int dir) {
   const MidiSetup was = m;
   auto step = [dir](uint8_t& v, int lo, int hi) { v = uint8_t(constrain(int(v) + dir, lo, hi)); };
   switch (field) {
-    case 0: {  // PRESET: the next one applied at once (from CUSTOM: OFF or ALL)
+    case 0: {  // PRESET: CUSTOM (kept), OFF, DAW, SYNTH, ALL, applied at once
       const int now = MidiPresetNow();
-      const int to = now == PRESET_CUSTOM ? (dir > 0 ? PRESET_OFF : PRESET_ALL) : constrain(now + dir, 0, PRESETS - 1);
-      if (to != now) ApplyMidiPreset(to);
+      if (now == PRESET_CUSTOM) {  // a hand-made setup: kept first, then OFF
+        if (dir > 0) { KeepMidiCustom(); ApplyMidiPreset(PRESET_OFF); }
+        return;
+      }
+      const int to = now + dir;
+      if (to < 0) { if (midi_custom.valid) RestoreMidiCustom(); return; }
+      if (to < PRESETS) ApplyMidiPreset(to);
       return;
     }
     case 1: m.clock_in = StepPort(m.clock_in, dir, true); break;
@@ -4988,6 +5006,36 @@ FLASHMEM void AppLoom::ApplyMidiPreset(int preset) {
         tr.dream->val[DreamBase::CV] = int16_t(tr.dream->val[DreamBase::CV] | 2);
         tr.dream->ApplyAll();
       }
+  dirty = true;
+}
+
+FLASHMEM void AppLoom::KeepMidiCustom() {
+  using namespace loom;
+  MidiCustom& c = midi_custom;
+  c.valid = true;
+  c.setup = midi_setup;
+  for (int k = 0; k < NUM_CV_OUTS; k++) c.out[k] = midi_out_cfg[k];
+  for (int t = 0; t < NUM_TRACKS; t++) c.dream_out[t] = tracks[t].dream ? tracks[t].dream->val[DreamBase::CV] : 1;
+  dirty = true;
+}
+
+FLASHMEM void AppLoom::RestoreMidiCustom() {
+  using namespace loom;
+  const MidiCustom& c = midi_custom;
+  MidiSetup& m = midi_setup;
+  MidiAllNotesOff(m.NotesOut());
+  // (what a preset sets; CLOCK IN, NOTES IN and NOTE CH stay as they are now)
+  m.clock_out = c.setup.clock_out;
+  m.notes_out = c.setup.notes_out;
+  m.thru = c.setup.thru;
+  m.dream_ch[0] = c.setup.dream_ch[0];
+  m.dream_ch[1] = c.setup.dream_ch[1];
+  for (int k = 0; k < NUM_CV_OUTS; k++) midi_out_cfg[k] = c.out[k];
+  for (int t = 0; t < NUM_TRACKS; t++)
+    if (tracks[t].dream && tracks[t].dream->val[DreamBase::CV] != c.dream_out[t]) {
+      tracks[t].dream->val[DreamBase::CV] = c.dream_out[t];
+      tracks[t].dream->ApplyAll();
+    }
   dirty = true;
 }
 
@@ -5649,12 +5697,23 @@ FLASHMEM void AppLoom::SaveFile() const {
     const MidiSetup& m = midi_setup;
     // (the outputs' part ends with a 2: a test build, 35fab366, saved them
     // without it, every one sending, before CHAN had OFF)
-    uint8_t q[9 + 4 * NUM_CV_OUTS + 1] = {m.clock_in, m.clock_out, m.notes_in, m.notes_in_ch, m.notes_out, m.thru,
+    uint8_t q[9 + 4 * NUM_CV_OUTS + 1 + MIDI_CUSTOM_BYTES] = {m.clock_in, m.clock_out, m.notes_in, m.notes_in_ch, m.notes_out, m.thru,
                                           m.dream_ch[0], m.dream_ch[1], uint8_t(mod_cursor)};
     q[9 + 4 * NUM_CV_OUTS] = 2;
     for (int k = 0; k < NUM_CV_OUTS; k++) {  // ... and the MIDI outputs
       const MidiOutCfg& c = midi_out_cfg[k];
       q[9 + 4 * k] = c.src; q[10 + 4 * k] = c.chan; q[11 + 4 * k] = c.type; q[12 + 4 * k] = c.num;
+    }
+    {  // ... and the kept CUSTOM setup (see MidiCustom)
+      const MidiCustom& c = midi_custom;
+      uint8_t* p = q + 9 + 4 * NUM_CV_OUTS + 1;
+      *p++ = c.valid ? 1 : 0;
+      *p++ = c.setup.clock_out; *p++ = c.setup.notes_out; *p++ = c.setup.thru;
+      *p++ = c.setup.dream_ch[0]; *p++ = c.setup.dream_ch[1];
+      for (int k = 0; k < NUM_CV_OUTS; k++) {
+        *p++ = c.out[k].src; *p++ = c.out[k].chan; *p++ = c.out[k].type; *p++ = c.out[k].num;
+      }
+      *p++ = uint8_t(c.dream_out[0]); *p++ = uint8_t(c.dream_out[1]);
     }
     const uint8_t n = sizeof(q);
     f.write(&n, 1);
@@ -5704,6 +5763,7 @@ FLASHMEM void AppLoom::LoadFile() {
   thread_spool_in = 0;
   using namespace loom;
   midi_setup = MidiSetup();  // (a file without one: the defaults)
+  midi_custom = MidiCustom();
   for (int k = 0; k < NUM_CV_OUTS; k++) midi_out_cfg[k] = MIDI_OUT_DEFAULT(k);
   for (auto& tr : tracks)
     if (tr.inst[ECHO][1]) static_cast<EchoDevice*>(tr.inst[ECHO][1])->SetOff(0);
@@ -5909,6 +5969,26 @@ FLASHMEM void AppLoom::LoadFile() {
                   if (c.num > 127) c.num = 1;
                   midi_out_cfg[k] = c;
                 }
+              constexpr int CQ = 9 + 4 * NUM_CV_OUTS + 1;  // the kept CUSTOM setup
+              if (qn >= CQ + MIDI_CUSTOM_BYTES && q[CQ - 1] == 2 && q[CQ] == 1) {
+                MidiCustom& c = midi_custom;
+                const uint8_t* p = q + CQ + 1;
+                c.setup = MidiSetup();
+                c.setup.clock_out = *p++; c.setup.notes_out = *p++; c.setup.thru = *p++;
+                c.setup.dream_ch[0] = *p++; c.setup.dream_ch[1] = *p++;
+                c.setup.Sanitize();
+                for (int k = 0; k < NUM_CV_OUTS; k++) {
+                  MidiOutCfg o = {p[0], p[1], p[2], p[3]};
+                  p += 4;
+                  if (o.src > MO_FOLLOW) o.src = MO_FOLLOW;
+                  if (o.chan > 16) o.chan = 0;
+                  if (o.type >= MT_TYPES) o.type = MT_AUTO;
+                  if (o.num > 127) o.num = 1;
+                  c.out[k] = o;
+                }
+                for (auto& d : c.dream_out) { d = *p++; if (d > 3) d = 1; }
+                c.valid = true;
+              }
             }
           }
         }
