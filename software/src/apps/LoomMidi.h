@@ -135,7 +135,10 @@ struct MidiLoopGuard {
   void Tick() {  // (the main loop: a loop gone quiet is over)
     const uint32_t now = millis();
     for (int i = 0; i < 3; i++)
-      if (looped[i] && now - last_echo[i] > CLEAR_MS) { looped[i] = false; score[i] = 0; }
+      // (a loop gone quiet: the port stays suspect, one more echo makes it a
+      // loop again at once, while other messages wear the doubt away; without
+      // it a slow source let five echoes back in each time it paused)
+      if (looped[i] && now - last_echo[i] > CLEAR_MS) { looped[i] = false; score[i] = LOOP_AT - 1; }
   }
 };
 inline MidiLoopGuard midi_loop;
