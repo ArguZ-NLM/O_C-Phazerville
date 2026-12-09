@@ -84,15 +84,20 @@ constexpr MidiPreset MIDI_PRESETS[PRESETS] = {
 // jack's out to its in, a USB device or a DAW echoing what LOOM sends) is a
 // loop. LOOM keeps the last channel messages it sent on each port; when they
 // keep coming back on that port, the port is LOOPED: what comes in there is
-// ignored (no notes, no clock, no thru) while LOOM still sends; 2 s without
-// an echo (the cable pulled) and it is back (Sascha 2026-12-09: "a clown who
-// connects the midi in to the midi out")
+// ignored (no notes, no clock, no thru) while LOOM still sends, and a box
+// says so for as long as the loop is there, no button takes it away
+// (Sascha 2026-12-09, "a clown who connects the midi in to the midi out",
+// then "it stays until the cable is out again"). To know when it is gone
+// even with nothing else to send, LOOM sends the looped port an Active
+// Sensing (0xFE) 5 times a second; a second without any echo and the loop
+// is over. The port then stays suspect: one more echo and it is a loop again
 struct MidiLoopGuard {
   static constexpr int N = 32;          // messages kept a port
   static constexpr uint32_t ECHO_MS = 300;   // (the jack's send buffer: up to ~160 ms)
   static constexpr uint8_t LOOP_AT = 6;      // echoes (less the others) before it is a loop
-  static constexpr uint32_t CLEAR_MS = 2000;
-  struct Sent { uint8_t st, d1, d2; uint32_t at; };
+  static constexpr uint32_t PROBE_MS = 200;  // Active Sensing sent a looped port this often
+  static constexpr uint32_t CLEAR_MS = 1000; // no echo this long: the loop is over
+  uint32_t probe_at[3] = {};  struct Sent { uint8_t st, d1, d2; uint32_t at; };
   Sent ring[3][N] = {};
   uint8_t head[3] = {}, score[3] = {};
   bool looped[3] = {};
@@ -132,13 +137,29 @@ struct MidiLoopGuard {
   }
   bool Looped(uint8_t bit) const { return looped[Index(bit)]; }
   uint8_t LoopedPorts() const { return uint8_t((looped[0] ? MP_USB : 0) | (looped[1] ? MP_HOST : 0) | (looped[2] ? MP_DIN : 0)); }
-  void Tick() {  // (the main loop: a loop gone quiet is over)
+  // a system message in on `bit`: true when it is to be ignored (looped);
+  // an Active Sensing there is the probe come back
+  bool InSystem(uint8_t bit, uint8_t type) {
+    const int i = Index(bit);
+    if (looped[i] && type == 0xFE && millis() - probe_at[i] <= ECHO_MS) last_echo[i] = millis();
+    return looped[i];
+  }
+  // the main loop: each looped port probed; one without an echo for a
+  // second is clear again, suspect (one more echo makes it a loop at once,
+  // while other messages wear the doubt away)
+  void Tick() {
     const uint32_t now = millis();
-    for (int i = 0; i < 3; i++)
-      // (a loop gone quiet: the port stays suspect, one more echo makes it a
-      // loop again at once, while other messages wear the doubt away; without
-      // it a slow source let five echoes back in each time it paused)
-      if (looped[i] && now - last_echo[i] > CLEAR_MS) { looped[i] = false; score[i] = LOOP_AT - 1; }
+    for (int i = 0; i < 3; i++) {
+      if (!looped[i]) continue;
+      if (now - last_echo[i] > CLEAR_MS) { looped[i] = false; score[i] = LOOP_AT - 1; continue; }
+      if (now - probe_at[i] >= PROBE_MS) {
+        probe_at[i] = now;
+        const uint8_t bit = uint8_t(1 << i);
+        if (bit & MP_USB) usbMIDI.sendRealTime(0xFE);
+        if (bit & MP_HOST) for (auto& h : usbHostMIDI) h.sendRealTime(0xFE);
+        if ((bit & MP_DIN) && MIDI_Uses_Serial8) MIDI1.sendRealTime(midi::ActiveSensing);
+      }
+    }
   }
 };
 inline MidiLoopGuard midi_loop;

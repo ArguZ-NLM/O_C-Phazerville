@@ -1985,7 +1985,7 @@ FLASHMEM static void LoomReadMIDI(T& device, uint8_t port) {
     // ignored while it does, see LoomMidi.h)
     if (msg.message >= 0x80 && msg.message <= 0xE0) {
       if (loom::midi_loop.In(port, uint8_t(msg.message | ((msg.channel - 1) & 15)), msg.data1, msg.data2)) continue;
-    } else if (loom::midi_loop.Looped(port)) {
+    } else if (loom::midi_loop.InSystem(port, uint8_t(msg.message))) {
       continue;
     }
     const bool clock_msg = msg.message == midi::Clock || msg.message == midi::Start || msg.message == midi::Continue
@@ -6166,26 +6166,19 @@ FLASHMEM void AppLoom::View() const {
     gfxFrame(bx + 2, 23, bw - 4, 15);
     gfxPrint(bx + 7, 27, txt);
   }
-  // LOOP GUARD: a MIDI port found looped: a box for 2 s, then a blinking
-  // LOOP in the top right corner while it lasts (its input ignored)
+  // LOOP GUARD: a MIDI port found looped: a box while the loop is there (its
+  // input ignored meanwhile; no button takes it away)
   if (const uint8_t lp = loom::midi_loop.LoopedPorts()) {
-    if (loom::midi_loop.found_at && millis() - loom::midi_loop.found_at < 2000) {
-      const uint8_t fp = loom::midi_loop.found_ports;
-      const char* port = fp == loom::MP_USB ? PSTR("USB") : fp == loom::MP_HOST ? PSTR("HOST") : PSTR("DIN");
-      char txt[20];
-      snprintf(txt, sizeof(txt), "MIDI LOOP %s", port);
-      const int tw = 6 * int(strlen(txt)), bw = tw + 10, bx = (128 - bw) / 2;
-      graphics.clearRect(bx, 16, bw, 30);
-      gfxFrame(bx, 16, bw, 30);
-      gfxPrint(bx + 5, 20, txt);
-      gfxPrint(bx + (bw - 6 * 13) / 2, 33, PSTR("input ignored"));
-      gfxInvert(bx + 1, 17, bw - 2, 12);
-    } else if ((millis() / 400) % 2) {
-      (void)lp;
-      graphics.clearRect(102, 0, 26, 9);
-      gfxPrint(103, 1, PSTR("LOOP"));
-      gfxInvert(102, 0, 26, 9);
-    }
+    char txt[24];
+    snprintf(txt, sizeof(txt), "MIDI LOOP%s%s%s", lp & loom::MP_USB ? " USB" : "", lp & loom::MP_HOST ? " HOST" : "",
+             lp & loom::MP_DIN ? " DIN" : "");
+    const int tw = std::max(6 * int(strlen(txt)), 6 * 14), bw = tw + 10, bx = (128 - bw) / 2;
+    graphics.clearRect(bx, 10, bw, 42);
+    gfxFrame(bx, 10, bw, 42);
+    gfxPrint(bx + (bw - 6 * int(strlen(txt))) / 2, 14, txt);
+    gfxInvert(bx + 1, 11, bw - 2, 12);
+    gfxPrint(bx + (bw - 6 * 13) / 2, 27, PSTR("input ignored"));
+    gfxPrint(bx + (bw - 6 * 12) / 2, 39, PSTR("check cables"));
   }
   if (undone_at && millis() - undone_at < 1200) {  // the reset undone (L held)
     graphics.clearRect(40, 22, 48, 15);
