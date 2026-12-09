@@ -5006,6 +5006,14 @@ FLASHMEM int AppLoom::MidiPresetNow() const {
   return PRESET_CUSTOM;
 }
 
+// DREAM's OUT set from the MIDI setup: just that setting (its Apply does
+// nothing more). Not ApplyAll: that applied every setting again (the piece,
+// the scale, the voices) under DREAM A's engine playing in the audio
+// interrupt, and the module crashed turning PRESET to CUSTOM (Sascha 2026-12-09)
+static void SetDreamOut(loom::DreamBase* d, int v) {
+  d->val[loom::DreamBase::CV] = d->cur[loom::DreamBase::CV] = int16_t(v);
+}
+
 FLASHMEM void AppLoom::ApplyMidiPreset(int preset) {
   using namespace loom;
   MidiSetup& m = midi_setup;
@@ -5020,10 +5028,7 @@ FLASHMEM void AppLoom::ApplyMidiPreset(int preset) {
   for (int k = 0; k < NUM_CV_OUTS; k++) midi_out_cfg[k] = PresetOut(preset, k);
   if (preset != PRESET_OFF)  // DREAM's notes out on MIDI too (OFF -> MIDI, CV -> CV+MI)
     for (auto& tr : tracks)
-      if (tr.dream && !(tr.dream->val[DreamBase::CV] & 2)) {
-        tr.dream->val[DreamBase::CV] = int16_t(tr.dream->val[DreamBase::CV] | 2);
-        tr.dream->ApplyAll();
-      }
+      if (tr.dream && !(tr.dream->val[DreamBase::CV] & 2)) SetDreamOut(tr.dream, tr.dream->val[DreamBase::CV] | 2);
   dirty = true;
 }
 
@@ -5129,10 +5134,7 @@ FLASHMEM void AppLoom::RestoreMidiCustom(int i) {
   m.dream_ch[1] = c.setup.dream_ch[1];
   for (int k = 0; k < NUM_CV_OUTS; k++) midi_out_cfg[k] = c.out[k];
   for (int t = 0; t < NUM_TRACKS; t++)
-    if (tracks[t].dream && tracks[t].dream->val[DreamBase::CV] != c.dream_out[t]) {
-      tracks[t].dream->val[DreamBase::CV] = c.dream_out[t];
-      tracks[t].dream->ApplyAll();
-    }
+    if (tracks[t].dream && tracks[t].dream->val[DreamBase::CV] != c.dream_out[t]) SetDreamOut(tracks[t].dream, c.dream_out[t]);
   dirty = true;
 }
 
