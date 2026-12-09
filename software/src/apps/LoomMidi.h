@@ -80,9 +80,83 @@ constexpr MidiPreset MIDI_PRESETS[PRESETS] = {
 
 // a channel message (note on / off, CC, pressure ...) to the ports:
 // status 0x80..0xE0 with the channel in its low 4 bits (0-15)
+// LOOP GUARD: a port whose output comes straight back in (a cable from the
+// jack's out to its in, a USB device or a DAW echoing what LOOM sends) is a
+// loop. LOOM keeps the last channel messages it sent on each port; when they
+// keep coming back on that port, the port is LOOPED: what comes in there is
+// ignored (no notes, no clock, no thru) while LOOM still sends; 2 s without
+// an echo (the cable pulled) and it is back (Sascha 2026-12-09: "a clown who
+// connects the midi in to the midi out")
+struct MidiLoopGuard {
+  static constexpr int N = 32;          // messages kept a port
+  static constexpr uint32_t ECHO_MS = 300;   // (the jack's send buffer: up to ~160 ms)
+  static constexpr uint8_t LOOP_AT = 6;      // echoes (less the others) before it is a loop
+  static constexpr uint32_t CLEAR_MS = 2000;
+  struct Sent { uint8_t st, d1, d2; uint32_t at; };
+  Sent ring[3][N] = {};
+  uint8_t head[3] = {}, score[3] = {};
+  bool looped[3] = {};
+  uint32_t last_echo[3] = {};
+  uint32_t found_at = 0;     // when a loop was last found (shown in a box a moment)
+  uint8_t found_ports = 0;
+  static int Index(uint8_t bit) { return bit == MP_USB ? 0 : bit == MP_HOST ? 1 : 2; }
+  // (a note on at velocity 0 is a note off: the jack's library hands it in as one)
+  static uint8_t Norm(uint8_t st, uint8_t d2) { return (st & 0xF0) == 0x90 && !d2 ? uint8_t(0x80 | (st & 15)) : st; }
+  void Sent_(uint8_t ports, uint8_t st, uint8_t d1, uint8_t d2) {
+    const uint32_t now = millis();
+    for (int i = 0; i < 3; i++) {
+      if (!(ports & (1 << i))) continue;
+      ring[i][head[i]++ % N] = {Norm(st, d2), d1, d2, now ? now : 1};
+    }
+  }
+  // a channel message in on `bit`: true when it is to be ignored (looped)
+  bool In(uint8_t bit, uint8_t st, uint8_t d1, uint8_t d2) {
+    const int i = Index(bit);
+    const uint32_t now = millis();
+    st = Norm(st, d2);
+    bool echo = false;
+    for (auto& e : ring[i])
+      if (e.at && e.st == st && e.d1 == d1 && e.d2 == d2 && now - e.at <= ECHO_MS) { e.at = 0; echo = true; break; }  // (each sent one matched once)
+    if (echo) {
+      last_echo[i] = now;
+      if (score[i] < 20) score[i]++;
+    } else if (score[i]) {
+      score[i]--;
+    }
+    if (!looped[i] && score[i] >= LOOP_AT) {
+      looped[i] = true;
+      found_at = now ? now : 1;
+      found_ports = uint8_t(1 << i);
+    }
+    return looped[i];
+  }
+  bool Looped(uint8_t bit) const { return looped[Index(bit)]; }
+  uint8_t LoopedPorts() const { return uint8_t((looped[0] ? MP_USB : 0) | (looped[1] ? MP_HOST : 0) | (looped[2] ? MP_DIN : 0)); }
+  void Tick() {  // (the main loop: a loop gone quiet is over)
+    const uint32_t now = millis();
+    for (int i = 0; i < 3; i++)
+      if (looped[i] && now - last_echo[i] > CLEAR_MS) { looped[i] = false; score[i] = 0; }
+  }
+};
+inline MidiLoopGuard midi_loop;
+
+// CLOCK IN takes one port at a time: the first one a clock comes from, until
+// it has been quiet half a second (the same clock arriving twice, from the
+// computer and back round a loop, counted double: twice the tempo)
+inline uint8_t midi_clock_port = 0;
+inline uint32_t midi_clock_port_at = 0;
+inline bool MidiClockFrom(uint8_t bit) {
+  const uint32_t now = millis();
+  if (midi_clock_port && midi_clock_port != bit && now - midi_clock_port_at < 500) return false;
+  midi_clock_port = bit;
+  midi_clock_port_at = now;
+  return true;
+}
+
 inline void MidiSend(uint8_t ports, uint8_t status, uint8_t d1, uint8_t d2) {
   const uint8_t type = status & 0xF0, ch = uint8_t((status & 15) + 1);
   if (type < 0x80 || type > 0xE0) return;
+  midi_loop.Sent_(ports, status, d1, d2);
   if (ports & MP_USB) usbMIDI.send(type, d1, d2, ch, 0);
   if (ports & MP_HOST) for (auto& h : usbHostMIDI) h.send(type, d1, d2, ch, 0);
   if ((ports & MP_DIN) && MIDI_Uses_Serial8) MIDI1.send(midi::MidiType(type), d1, d2, ch);
@@ -116,13 +190,14 @@ inline void MidiAllNotesOff(uint8_t ports) {
 }
 
 // THRU: a message that came in on port `from` (one bit) goes out on the
-// other ports, if THRU takes that port; the jack is the exception: DIN in
-// goes to DIN out as well (a MIDI thru, as the jack pair always had). The
+// other ports, if THRU takes that port; never back out of the port it came
+// in on (DIN in went to DIN out too until 2026-12-09: with the jacks joined
+// by a cable, every message went round for ever). The
 // clock and the transport are not passed here (CLOCK OUT sends them), nor
 // SysEx (LOOM doesn't read it)
 inline void MidiThru(uint8_t from, uint8_t type, uint8_t ch, uint8_t d1, uint8_t d2) {
   if (!(midi_setup.Thru() & from) || type < 0x80 || type > 0xE0) return;
-  const uint8_t to = from == MP_DIN ? MP_ALL : uint8_t(MP_ALL & ~from);
+  const uint8_t to = uint8_t(MP_ALL & ~from);
   MidiSend(to, uint8_t(type | ((ch - 1) & 15)), d1, d2);
 }
 

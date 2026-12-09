@@ -1981,9 +1981,17 @@ FLASHMEM static void LoomReadMIDI(T& device, uint8_t port) {
       device.getChannel(), device.getType(), device.getData1(), device.getData2()
     };
     if (msg.message == midi::SystemExclusive || msg.message == midi::ProgramChange) continue;
+    // (LOOP GUARD: a port that sends LOOM's own messages straight back is
+    // ignored while it does, see LoomMidi.h)
+    if (msg.message >= 0x80 && msg.message <= 0xE0) {
+      if (loom::midi_loop.In(port, uint8_t(msg.message | ((msg.channel - 1) & 15)), msg.data1, msg.data2)) continue;
+    } else if (loom::midi_loop.Looped(port)) {
+      continue;
+    }
     const bool clock_msg = msg.message == midi::Clock || msg.message == midi::Start || msg.message == midi::Continue
       || msg.message == midi::Stop || msg.message == midi::SongPosition;
     if (clock_msg && !(midi_setup.ClockIn() & port)) continue;  // (another port's clock: not followed)
+    if (clock_msg && !loom::MidiClockFrom(port)) continue;       // (one port's clock at a time)
     if (clock_msg && loom::tempo_clock && loom::tempo_clock->midi()) {
       // the clock followed, passed on to CLOCK OUT's other ports (as it came)
       const uint8_t to = uint8_t(midi_setup.ClockOut() & ~port);
@@ -2034,6 +2042,7 @@ FLASHMEM void AppLoom::ReadMIDI() {
   // (the MIDI library echoes the jack's input to its output by itself:
   // off, LOOM's THRU decides; set each time, another app may turn it on)
   MIDI1.turnThruOff();
+  loom::midi_loop.Tick();
   LoomReadMIDI(usbMIDI, loom::MP_USB);
   LoomReadMIDI(usbHostMIDI[0], loom::MP_HOST);
   LoomReadMIDI(usbHostMIDI[1], loom::MP_HOST);
@@ -6151,6 +6160,27 @@ FLASHMEM void AppLoom::View() const {
     gfxFrame(bx, 21, bw, 19);
     gfxFrame(bx + 2, 23, bw - 4, 15);
     gfxPrint(bx + 7, 27, txt);
+  }
+  // LOOP GUARD: a MIDI port found looped: a box for 2 s, then a blinking
+  // LOOP in the top right corner while it lasts (its input ignored)
+  if (const uint8_t lp = loom::midi_loop.LoopedPorts()) {
+    if (loom::midi_loop.found_at && millis() - loom::midi_loop.found_at < 2000) {
+      const uint8_t fp = loom::midi_loop.found_ports;
+      const char* port = fp == loom::MP_USB ? PSTR("USB") : fp == loom::MP_HOST ? PSTR("HOST") : PSTR("DIN");
+      char txt[20];
+      snprintf(txt, sizeof(txt), "MIDI LOOP %s", port);
+      const int tw = 6 * int(strlen(txt)), bw = tw + 10, bx = (128 - bw) / 2;
+      graphics.clearRect(bx, 16, bw, 30);
+      gfxFrame(bx, 16, bw, 30);
+      gfxPrint(bx + 5, 20, txt);
+      gfxPrint(bx + (bw - 6 * 13) / 2, 33, PSTR("input ignored"));
+      gfxInvert(bx + 1, 17, bw - 2, 12);
+    } else if ((millis() / 400) % 2) {
+      (void)lp;
+      graphics.clearRect(102, 0, 26, 9);
+      gfxPrint(103, 1, PSTR("LOOP"));
+      gfxInvert(102, 0, 26, 9);
+    }
   }
   if (undone_at && millis() - undone_at < 1200) {  // the reset undone (L held)
     graphics.clearRect(40, 22, 48, 15);
