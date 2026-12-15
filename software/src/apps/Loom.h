@@ -1969,10 +1969,22 @@ FLASHMEM void AppLoom::Suspend() {
 
 // MIDI is normally read by Quadrants; while Loom runs it feeds the same
 // shared MIDI maps itself (no SysEx, no program changes). `port` is where it
-// came in (MP_USB, MP_HOST, MP_DIN): the MIDI page's CLOCK IN takes the
+// came in (MP_USB, MP_HOST, MP_DIN, MP_BUS): the MIDI page's CLOCK IN takes the
 // clock and the transport only from its ports, NOTES IN the notes and the
 // pressure only from its ports (and channel) for LOOM's instruments (the
 // maps keep their own channel, from any port), THRU passes the rest on
+// the 200e preset bus's MIDI ring, read like a MIDI port (clock and
+// transport: status 0xF8 and up; other messages carry the bus mask in
+// place of the channel and are skipped)
+struct BusMidiIn {
+  uint8_t st = 0, d1 = 0, d2 = 0;
+  bool read() { return OC::PresetBus::ReadMidiRx(st, d1, d2); }
+  uint8_t getType() const { return st >= 0xF8 ? st : uint8_t(st & 0xF0); }
+  uint8_t getChannel() const { return 1; }
+  uint8_t getData1() const { return d1; }
+  uint8_t getData2() const { return d2; }
+};
+
 template <typename T>
 FLASHMEM static void LoomReadMIDI(T& device, uint8_t port) {
   using loom::midi_setup;
@@ -1982,8 +1994,11 @@ FLASHMEM static void LoomReadMIDI(T& device, uint8_t port) {
     };
     if (msg.message == midi::SystemExclusive || msg.message == midi::ProgramChange) continue;
     // (LOOP GUARD: a port that sends LOOM's own messages straight back is
-    // ignored while it does, see LoomMidi.h)
-    if (msg.message >= 0x80 && msg.message <= 0xE0) {
+    // ignored while it does, see LoomMidi.h; the bus: its clock and
+    // transport only, no loop guard, LOOM never hears itself there)
+    if (port == loom::MP_BUS) {
+      if (msg.message < 0xF8) continue;
+    } else if (msg.message >= 0x80 && msg.message <= 0xE0) {
       if (loom::midi_loop.In(port, uint8_t(msg.message | ((msg.channel - 1) & 15)), msg.data1, msg.data2)) continue;
     } else if (loom::midi_loop.InSystem(port, uint8_t(msg.message))) {
       continue;
@@ -2047,6 +2062,12 @@ FLASHMEM void AppLoom::ReadMIDI() {
   LoomReadMIDI(usbHostMIDI[0], loom::MP_HOST);
   LoomReadMIDI(usbHostMIDI[1], loom::MP_HOST);
   LoomReadMIDI(MIDI1, loom::MP_DIN);
+  // the 200e preset bus: read always (its ring empties), followed only
+  // when CLOCK IN is BUS
+  if (OC::Buchla200eHardware()) {
+    BusMidiIn bus;
+    LoomReadMIDI(bus, loom::MP_BUS);
+  }
 }
 
 // point the setting at a free MIDI map (or its current one) and let the next
@@ -4981,8 +5002,8 @@ FLASHMEM void AppLoom::AdjustMidiSetup(int field, int dir) {
       else if (to < PRESETS) ApplyMidiPreset(to);
       return;
     }
-    case 1: m.clock_in = StepPort(m.clock_in, dir, true); break;
-    case 2: m.clock_out = StepPort(m.clock_out, dir, false); break;
+    case 1: m.clock_in = StepPort(m.clock_in, dir, true, true); break;
+    case 2: m.clock_out = StepPort(m.clock_out, dir, false, true); break;
     case 3: m.notes_in = StepPort(m.notes_in, dir, true); break;
     case 4: step(m.notes_in_ch, 0, 16); break;
     case 5: m.notes_out = StepPort(m.notes_out, dir, false); break;

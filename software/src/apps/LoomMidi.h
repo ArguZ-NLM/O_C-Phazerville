@@ -4,33 +4,41 @@
 //   USB   the computer (usbMIDI)
 //   HOST  a synth or controller on the module's USB host (usbHostMIDI[0..1])
 //   DIN   the MIDI jack (MIDI1 on Serial8, when the board has one)
+//   BUS   the Buchla 200e preset bus, clock and transport only, on the
+//         200e hardware (CLOCK IN and CLOCK OUT; Sascha 2026-12-15). The
+//         bus only takes MIDI from the manager: CLOCK OUT BUS sends only
+//         while this module is the manager (MANAGER ON)
 // Called from the main loop only (usbMIDI is not safe from an interrupt:
 // see DREAM's SendMidi), except MidiDinRealTime, which writes the jack's
 // serial port and nothing else.
 #pragma once
 #include <stdint.h>
 #include "../HSMIDI.h"   // usbMIDI, usbHostMIDI, MIDI1
-#include "../OC_gpio.h"  // MIDI_Uses_Serial8
+#include "../OC_gpio.h"  // MIDI_Uses_Serial8, Buchla200eHardware
+#include "../PresetBus.h" // the bus MIDI rings
 
 namespace loom {
 
-enum : uint8_t { MP_USB = 1, MP_HOST = 2, MP_DIN = 4, MP_ALL = 7 };
+enum : uint8_t { MP_USB = 1, MP_HOST = 2, MP_DIN = 4, MP_ALL = 7, MP_BUS = 8 };  // (ALL: the cables, not the bus)
 
 // the setup screen's port choices, as saved (an index) and as bits
 // (OFF USB HOST DIN ALL HOST+DIN: the last added later, so shown before ALL,
-// see MIDI_PORT_ORDER); CLOCK IN and NOTES IN have no OFF
-enum : uint8_t { PI_OFF, PI_USB, PI_HOST, PI_DIN, PI_ALL, PI_HOST_DIN };
-constexpr uint8_t MIDI_PORT_BITS[6] = {0, MP_USB, MP_HOST, MP_DIN, MP_ALL, MP_HOST | MP_DIN};
-constexpr const char* MIDI_PORT_NAMES[6] = {"OFF", "USB", "HOST", "DIN", "ALL", "HOST+DIN"};
-constexpr int MIDI_PORT_CHOICES = 6;
-constexpr uint8_t MIDI_PORT_ORDER[6] = {PI_OFF, PI_USB, PI_HOST, PI_DIN, PI_HOST_DIN, PI_ALL};
-// a port choice turned a click (in MIDI_PORT_ORDER; no_off: from USB)
-inline uint8_t StepPort(uint8_t v, int dir, bool no_off) {
+// see MIDI_PORT_ORDER); CLOCK IN and NOTES IN have no OFF. BUS (the 200e
+// preset bus) only for CLOCK IN / OUT, last, and only on the 200e hardware
+enum : uint8_t { PI_OFF, PI_USB, PI_HOST, PI_DIN, PI_ALL, PI_HOST_DIN, PI_BUS };
+constexpr uint8_t MIDI_PORT_BITS[7] = {0, MP_USB, MP_HOST, MP_DIN, MP_ALL, MP_HOST | MP_DIN, MP_BUS};
+constexpr const char* MIDI_PORT_NAMES[7] = {"OFF", "USB", "HOST", "DIN", "ALL", "HOST+DIN", "BUS"};
+constexpr int MIDI_PORT_CHOICES = 7;
+constexpr uint8_t MIDI_PORT_ORDER[7] = {PI_OFF, PI_USB, PI_HOST, PI_DIN, PI_HOST_DIN, PI_ALL, PI_BUS};
+// a port choice turned a click (in MIDI_PORT_ORDER; no_off: from USB;
+// bus: BUS offered, on the 200e hardware)
+inline uint8_t StepPort(uint8_t v, int dir, bool no_off, bool bus = false) {
+  const int last = MIDI_PORT_CHOICES - ((bus && OC::Buchla200eHardware()) ? 1 : 2);
   int i = 0;
   while (i < MIDI_PORT_CHOICES - 1 && MIDI_PORT_ORDER[i] != v) i++;
   int n = i + (dir > 0 ? 1 : dir < 0 ? -1 : 0);
   if (n < (no_off ? 1 : 0)) n = no_off ? 1 : 0;
-  if (n > MIDI_PORT_CHOICES - 1) n = MIDI_PORT_CHOICES - 1;
+  if (n > last) n = last;
   return MIDI_PORT_ORDER[n];
 }
 
@@ -50,8 +58,8 @@ struct MidiSetup {
   uint8_t NotesOut() const { return MIDI_PORT_BITS[notes_out]; }
   uint8_t Thru() const { return MIDI_PORT_BITS[thru]; }
   void Sanitize() {
-    if (clock_in < 1 || clock_in > 5) clock_in = 4;
-    if (clock_out > 5) clock_out = 0;
+    if (clock_in < 1 || clock_in > 6) clock_in = 4;   // (6: BUS)
+    if (clock_out > 6) clock_out = 0;
     if (notes_in < 1 || notes_in > 5) notes_in = 4;
     if (notes_in_ch > 16) notes_in_ch = 0;
     if (notes_out > 5) notes_out = 0;
@@ -191,6 +199,7 @@ inline void MidiCC(uint8_t ports, int ch, int cc, int val) { MidiSend(ports, uin
 
 // clock, start, continue, stop (0xF8 0xFA 0xFB 0xFC) to the ports
 inline void MidiRealTime(uint8_t ports, uint8_t type) {
+  if (ports & MP_BUS) OC::PresetBus::QueueMidiTx(type, 0, 0, 0);  // (nothing unless MANAGER ON)
   if (ports & MP_USB) usbMIDI.sendRealTime(type);
   if (ports & MP_HOST) for (auto& h : usbHostMIDI) h.sendRealTime(type);
   if ((ports & MP_DIN) && MIDI_Uses_Serial8) MIDI1.sendRealTime(midi::MidiType(type));
@@ -199,7 +208,9 @@ inline void MidiRealTime(uint8_t ports, uint8_t type) {
 inline void MidiDinRealTime(uint8_t type) {
   if (MIDI_Uses_Serial8) MIDI1.sendRealTime(midi::MidiType(type));
 }
-// song position, in 16ths from the top
+// song position, in 16ths from the top (not to the bus: it carries the
+// clock and the transport only; there a Continue goes on from where the
+// receiver is)
 inline void MidiSongPosition(uint8_t ports, uint16_t sixteenths) {
   if (ports & MP_USB) usbMIDI.sendSongPosition(sixteenths);
   if (ports & MP_HOST) for (auto& h : usbHostMIDI) h.sendSongPosition(sixteenths);
