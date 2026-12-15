@@ -350,6 +350,8 @@ private:
   // MIDI setup screen: its row under the cursor (-1: not editing), grabbed
   int8_t setup_field = -1;
   bool setup_grab = false;
+  int8_t setup_col = 0;     // the matrix's column under the cursor (USB HST DIN BUS)
+  void MoveMidiSetupCursor(int dir);
   void AdjustMidiSetup(int field, int dir);
   int MidiPresetNow() const;          // the PRESET the setup matches (PRESET_CUSTOM: none)
   void ApplyMidiPreset(int preset);
@@ -1973,14 +1975,17 @@ FLASHMEM void AppLoom::Suspend() {
 // clock and the transport only from its ports, NOTES IN the notes and the
 // pressure only from its ports (and channel) for LOOM's instruments (the
 // maps keep their own channel, from any port), THRU passes the rest on
-// the 200e preset bus's MIDI ring, read like a MIDI port (clock and
-// transport: status 0xF8 and up; other messages carry the bus mask in
-// place of the channel and are skipped)
+// the 200e preset bus's MIDI ring, read like a MIDI port (status 0xF8 and
+// up: clock and transport; the others carry the 4 buses as a mask in place
+// of the channel: bus 1-4 is read as channel 1-4, the first one set)
 struct BusMidiIn {
   uint8_t st = 0, d1 = 0, d2 = 0;
   bool read() { return OC::PresetBus::ReadMidiRx(st, d1, d2); }
   uint8_t getType() const { return st >= 0xF8 ? st : uint8_t(st & 0xF0); }
-  uint8_t getChannel() const { return 1; }
+  uint8_t getChannel() const {
+    for (uint8_t b = 0; b < 4; b++) if (st & (0x8 >> b)) return uint8_t(b + 1);
+    return 1;
+  }
   uint8_t getData1() const { return d1; }
   uint8_t getData2() const { return d2; }
 };
@@ -1994,10 +1999,9 @@ FLASHMEM static void LoomReadMIDI(T& device, uint8_t port) {
     };
     if (msg.message == midi::SystemExclusive || msg.message == midi::ProgramChange) continue;
     // (LOOP GUARD: a port that sends LOOM's own messages straight back is
-    // ignored while it does, see LoomMidi.h; the bus: its clock and
-    // transport only, no loop guard, LOOM never hears itself there)
+    // ignored while it does, see LoomMidi.h; not the bus: LOOM never hears
+    // itself there)
     if (port == loom::MP_BUS) {
-      if (msg.message < 0xF8) continue;
     } else if (msg.message >= 0x80 && msg.message <= 0xE0) {
       if (loom::midi_loop.In(port, uint8_t(msg.message | ((msg.channel - 1) & 15)), msg.data1, msg.data2)) continue;
     } else if (loom::midi_loop.InSystem(port, uint8_t(msg.message))) {
@@ -2063,7 +2067,7 @@ FLASHMEM void AppLoom::ReadMIDI() {
   LoomReadMIDI(usbHostMIDI[1], loom::MP_HOST);
   LoomReadMIDI(MIDI1, loom::MP_DIN);
   // the 200e preset bus: read always (its ring empties), followed only
-  // when CLOCK IN is BUS
+  // where its BUS box is ticked
   if (OC::Buchla200eHardware()) {
     BusMidiIn bus;
     LoomReadMIDI(bus, loom::MP_BUS);
@@ -3178,6 +3182,7 @@ FLASHMEM void AppLoom::OnButton(const UI::Event &event) {
     switch (event.control) {
       case OC::CONTROL_BUTTON_R:
         if (setup_field < 0) { setup_field = 0; setup_grab = false; }
+        else if (loom::MidiMatrixRow(setup_field)) AdjustMidiSetup(setup_field, 0);  // (a box: ticked / unticked at once)
         else setup_grab = !setup_grab;
         break;
       case OC::CONTROL_BUTTON_Y:
@@ -3398,10 +3403,13 @@ FLASHMEM void AppLoom::OnEncoder(const UI::Event &event) {
     return;
   }
   if (view == MODS && mod_cursor == SETUP_CURSOR && setup_field >= 0) {
-    // the setup screen open: R moves through the rows; grabbed, it changes one
-    if (left) return;
-    if (!setup_grab) setup_field = int8_t(constrain(setup_field + dir, 0, MIDI_SETUP_ROWS - 1));
-    else AdjustMidiSetup(setup_field, dir);
+    // the setup screen open: R moves through the rows and the matrix's boxes
+    // (R push ticks one); on a text row, grabbed, it changes it. L jumps
+    // from row to row, the column kept
+    if (setup_grab) { if (!left) AdjustMidiSetup(setup_field, dir); return; }
+    if (left) setup_field = int8_t(constrain(setup_field + dir, 0, MIDI_SETUP_ROWS - 1));
+    else MoveMidiSetupCursor(dir);
+    setup_col = int8_t(constrain(int(setup_col), 0, MidiCols() - 1));
     return;
   }
   if (view == MODS && mod_cursor >= MIDI_CURSOR && map_field >= 0) {
@@ -4974,9 +4982,26 @@ FLASHMEM void AppLoom::DrawMidiOutputs() const {
   gfxPrint(0, 56, buf);
 }
 
-// the MIDI setup screen's rows (see LoomMidi.h's MidiSetup)
+// the MIDI setup screen's rows (see LoomMidi.h's MidiSetup): PRESET, the
+// matrix's 5 (short, to leave room for the boxes), then the text rows
 PROGMEM static const char MIDI_SETUP_NAMES[loom::MIDI_SETUP_ROWS][10] = {
-  "PRESET", "CLOCK IN", "CLOCK OUT", "NOTES IN", "NOTE CH", "NOTES OUT", "THRU", "DREAM A", "DREAM B"};
+  "PRESET", "CLK IN", "CLK OUT", "NOTE IN", "NOTE OUT", "THRU", "NOTE CH", "DREAM A", "DREAM B"};
+
+// R turned on the setup screen: through the matrix box by box (a row's
+// last box goes on to the next row's first), the other rows one by one
+FLASHMEM void AppLoom::MoveMidiSetupCursor(int dir) {
+  using namespace loom;
+  const int cols = MidiCols();
+  if (MidiMatrixRow(setup_field)) {
+    const int c = setup_col + dir;
+    if (c >= 0 && c < cols) { setup_col = int8_t(c); return; }
+    setup_field = int8_t(constrain(setup_field + dir, 0, MIDI_SETUP_ROWS - 1));
+    setup_col = int8_t(dir > 0 ? 0 : cols - 1);
+    return;
+  }
+  setup_field = int8_t(constrain(setup_field + dir, 0, MIDI_SETUP_ROWS - 1));
+  if (MidiMatrixRow(setup_field)) setup_col = int8_t(dir > 0 ? 0 : cols - 1);
+}
 
 FLASHMEM void AppLoom::AdjustMidiSetup(int field, int dir) {
   using namespace loom;
@@ -5002,12 +5027,10 @@ FLASHMEM void AppLoom::AdjustMidiSetup(int field, int dir) {
       else if (to < PRESETS) ApplyMidiPreset(to);
       return;
     }
-    case 1: m.clock_in = StepPort(m.clock_in, dir, true, true); break;
-    case 2: m.clock_out = StepPort(m.clock_out, dir, false, true); break;
-    case 3: m.notes_in = StepPort(m.notes_in, dir, true); break;
-    case 4: step(m.notes_in_ch, 0, 16); break;
-    case 5: m.notes_out = StepPort(m.notes_out, dir, false); break;
-    case 6: m.thru = StepPort(m.thru, dir, false); break;
+    case 1: case 2: case 3: case 4: case 5:  // a matrix box: ticked / unticked
+      if (setup_col >= 0 && setup_col < MidiCols()) m.Row(field - MIDI_MATRIX_FIRST) ^= MIDI_COL_BITS[setup_col];
+      break;
+    case 6: step(m.notes_in_ch, 0, 16); break;
     case 7: step(m.dream_ch[0], 1, 13); break;
     case 8: step(m.dream_ch[1], 1, 13); break;
   }
@@ -5030,7 +5053,7 @@ FLASHMEM int AppLoom::MidiPresetNow() const {
   const MidiSetup& m = midi_setup;
   for (int p = 0; p < PRESETS; p++) {
     const MidiPreset& r = MIDI_PRESETS[p];
-    bool same = m.clock_out == r.clock_out && m.notes_out == r.notes_out && m.thru == PI_OFF
+    bool same = m.clock_out == r.clock_out && m.notes_out == r.notes_out && !m.thru
                 && m.dream_ch[0] == 1 && m.dream_ch[1] == 5;
     for (int k = 0; same && k < NUM_CV_OUTS; k++) {
       const MidiOutCfg a = midi_out_cfg[k], b = PresetOut(p, k);
@@ -5057,7 +5080,7 @@ FLASHMEM void AppLoom::ApplyMidiPreset(int preset) {
   midi_custom_from = -1;
   m.clock_out = r.clock_out;
   m.notes_out = r.notes_out;
-  m.thru = PI_OFF;
+  m.thru = 0;
   m.dream_ch[0] = 1;
   m.dream_ch[1] = 5;
   for (int k = 0; k < NUM_CV_OUTS; k++) midi_out_cfg[k] = PresetOut(preset, k);
@@ -5071,7 +5094,7 @@ FLASHMEM void AppLoom::ApplyMidiPreset(int preset) {
 // the outputs', DREAM's 2 OUTs)
 void AppLoom::PackMidiSlot(const MidiCustom& c, uint8_t* p) {
   *p++ = c.valid ? 1 : 0;
-  *p++ = c.setup.clock_out; *p++ = c.setup.notes_out; *p++ = c.setup.thru;
+  *p++ = loom::PortsSaved(c.setup.clock_out); *p++ = loom::PortsSaved(c.setup.notes_out); *p++ = loom::PortsSaved(c.setup.thru);
   *p++ = c.setup.dream_ch[0]; *p++ = c.setup.dream_ch[1];
   for (int k = 0; k < loom::NUM_CV_OUTS; k++) {
     *p++ = c.out[k].src; *p++ = c.out[k].chan; *p++ = c.out[k].type; *p++ = c.out[k].num;
@@ -5082,7 +5105,8 @@ void AppLoom::UnpackMidiSlot(MidiCustom& c, const uint8_t* p) {
   using namespace loom;
   c = MidiCustom();
   if (*p++ != 1) return;
-  c.setup.clock_out = *p++; c.setup.notes_out = *p++; c.setup.thru = *p++;
+  c.setup.clock_out = PortsFromSaved(p[0], 0); c.setup.notes_out = PortsFromSaved(p[1], 0); c.setup.thru = PortsFromSaved(p[2], 0);
+  p += 3;
   c.setup.dream_ch[0] = *p++; c.setup.dream_ch[1] = *p++;
   c.setup.Sanitize();
   for (int k = 0; k < NUM_CV_OUTS; k++) {
@@ -5176,46 +5200,62 @@ FLASHMEM void AppLoom::RestoreMidiCustom(int i) {
 FLASHMEM void AppLoom::DrawMidiSetup() const {
   using namespace loom;
   const MidiSetup& m = midi_setup;
-  gfxPrint(1, 0, PSTR("MIDI SETUP"));
+  char buf[12];
+  // the title: MIDI and the PRESET (row 0: a preset; CUSTOM n (a kept one);
+  // CUSTOM n* (one brought back, edited); CUSTOM * (not kept yet))
+  {
+    const int p = MidiPresetNow(), sl = p == PRESET_CUSTOM ? MidiSlotNow() : -1;
+    if (p != PRESET_CUSTOM) snprintf(buf, sizeof(buf), "%s", MIDI_PRESET_NAMES[p]);
+    else if (sl >= 0) snprintf(buf, sizeof(buf), "CUSTOM %d", sl + 1);
+    else if (midi_custom_from >= 0) snprintf(buf, sizeof(buf), "CUSTOM %d*", midi_custom_from + 1);
+    else snprintf(buf, sizeof(buf), "CUSTOM *");
+  }
+  gfxPrint(1, 0, PSTR("MIDI"));
+  gfxPrint(32, 0, buf);
+  if (setup_field == 0) {
+    gfxInvert(30, 0, 6 * int(strlen(buf)) + 3, 9);
+    if (setup_grab) gfxFrame(29, 0, 6 * int(strlen(buf)) + 5, 9);
+  }
   DrawClockMark(96, 1);
   gfxPrint(110, 0, PSTR("5/5"));
   gfxLine(0, 9, 127, 9);
-  constexpr int VISIBLE = 6;
-  const int top = setup_field < VISIBLE ? 0 : setup_field - VISIBLE + 1;
-  char buf[12];
-  for (int r = top; r < top + VISIBLE && r < MIDI_SETUP_ROWS; r++) {
-    const int y = 12 + (r - top) * 9;
-    gfxPrint(2, y, MIDI_SETUP_NAMES[r]);
-    switch (r) {
-      case 0: {  // a preset; CUSTOM n (a kept one); CUSTOM n* (one brought back, edited); CUSTOM * (not kept yet)
-        const int p = MidiPresetNow(), sl = p == PRESET_CUSTOM ? MidiSlotNow() : -1;
-        if (p != PRESET_CUSTOM) snprintf(buf, sizeof(buf), "%s", MIDI_PRESET_NAMES[p]);
-        else if (sl >= 0) snprintf(buf, sizeof(buf), "CUSTOM %d", sl + 1);
-        else if (midi_custom_from >= 0) snprintf(buf, sizeof(buf), "CUSTOM %d*", midi_custom_from + 1);
-        else snprintf(buf, sizeof(buf), "CUSTOM *");
-        break;
+
+  if (setup_field < MIDI_MATRIX_FIRST + MIDI_MATRIX_ROWS) {
+    // the matrix: a row per kind, a column per port, a box ticked where it goes
+    const int cols = MidiCols();
+    constexpr int X0 = 50, CW = 19;
+    for (int c = 0; c < cols; c++) gfxPrint(X0 + c * CW + 1, 11, MIDI_COL_NAMES[c]);
+    for (int r = 0; r < MIDI_MATRIX_ROWS; r++) {
+      const int field = MIDI_MATRIX_FIRST + r, y = 20 + r * 9;
+      gfxPrint(2, y, MIDI_SETUP_NAMES[field]);
+      if (field == setup_field) gfxInvert(0, y - 1, 49, 9);
+      const uint8_t ports = m.Row(r);
+      for (int c = 0; c < cols; c++) {
+        const int bx = X0 + c * CW + 6;
+        if (ports & MIDI_COL_BITS[c]) gfxRect(bx, y, 7, 7);
+        else gfxFrame(bx, y, 7, 7);
+        if (field == setup_field && c == setup_col) gfxFrame(bx - 2, y - 2, 11, 10);  // (10 high: the last row ends at the screen's edge)
       }
-      case 1: snprintf(buf, sizeof(buf), "%s", MIDI_PORT_NAMES[m.clock_in]); break;
-      case 2: snprintf(buf, sizeof(buf), "%s", MIDI_PORT_NAMES[m.clock_out]); break;
-      case 3: snprintf(buf, sizeof(buf), "%s", MIDI_PORT_NAMES[m.notes_in]); break;
-      case 4: if (m.notes_in_ch) snprintf(buf, sizeof(buf), "%d", m.notes_in_ch); else snprintf(buf, sizeof(buf), "OMNI"); break;
-      case 5: snprintf(buf, sizeof(buf), "%s", MIDI_PORT_NAMES[m.notes_out]); break;
-      case 6: snprintf(buf, sizeof(buf), "%s", MIDI_PORT_NAMES[m.thru]); break;
-      case 7: case 8: {
-        const int c = m.dream_ch[r - 7];
+    }
+  } else {
+    // below the matrix: NOTE CH, DREAM A, DREAM B
+    for (int field = MIDI_MATRIX_FIRST + MIDI_MATRIX_ROWS; field < MIDI_SETUP_ROWS; field++) {
+      const int y = 12 + (field - (MIDI_MATRIX_FIRST + MIDI_MATRIX_ROWS)) * 9;
+      gfxPrint(2, y, MIDI_SETUP_NAMES[field]);
+      if (field == 6) {
+        if (m.notes_in_ch) snprintf(buf, sizeof(buf), "%d", m.notes_in_ch); else snprintf(buf, sizeof(buf), "OMNI");
+      } else {
+        const int c = m.dream_ch[field - 7];
         snprintf(buf, sizeof(buf), "%d-%d", c, c + 3);
-        break;
+      }
+      gfxPrint(68, y, buf);
+      if (field == setup_field) {
+        gfxInvert(0, y - 1, 64, 9);
+        if (setup_grab) gfxInvert(66, y - 1, 6 * int(strlen(buf)) + 3, 9);
       }
     }
-    gfxPrint(68, y, buf);
-    if (r == setup_field) {
-      gfxInvert(0, y - 1, 64, 9);
-      if (setup_grab) gfxInvert(66, y - 1, 6 * int(strlen(buf)) + 3, 9);
-    }
+    gfxPrint(122, 11, "^");
   }
-  // (more rows below / above: a small arrow at the side)
-  if (top + VISIBLE < MIDI_SETUP_ROWS) gfxPrint(122, 56, "v");
-  if (top > 0) gfxPrint(122, 11, "^");
 }
 
 FLASHMEM void AppLoom::DrawMidiMaps() const {
@@ -5838,7 +5878,7 @@ FLASHMEM void AppLoom::SaveFile() const {
     const MidiSetup& m = midi_setup;
     // (the outputs' part ends with a 2: a test build, 35fab366, saved them
     // without it, every one sending, before CHAN had OFF)
-    uint8_t q[9 + 4 * NUM_CV_OUTS + 1 + MIDI_CUSTOM_BYTES] = {m.clock_in, m.clock_out, m.notes_in, m.notes_in_ch, m.notes_out, m.thru,
+    uint8_t q[9 + 4 * NUM_CV_OUTS + 1 + MIDI_CUSTOM_BYTES] = {PortsSaved(m.clock_in), PortsSaved(m.clock_out), PortsSaved(m.notes_in), m.notes_in_ch, PortsSaved(m.notes_out), PortsSaved(m.thru),
                                           m.dream_ch[0], m.dream_ch[1], uint8_t(mod_cursor)};
     q[9 + 4 * NUM_CV_OUTS] = 2;
     for (int k = 0; k < NUM_CV_OUTS; k++) {  // ... and the MIDI outputs
@@ -6100,8 +6140,11 @@ FLASHMEM void AppLoom::LoadFile() {
             if (dream_ok && f.read(&mark, 1) == 1 && mark == 'Q' && f.read(&qn, 1) == 1 && qn <= sizeof(q)
                 && f.read(q, qn) == qn && qn >= 8) {  // the MIDI setup
               MidiSetup& m = midi_setup;
-              m.clock_in = q[0]; m.clock_out = q[1]; m.notes_in = q[2]; m.notes_in_ch = q[3];
-              m.notes_out = q[4]; m.thru = q[5]; m.dream_ch[0] = q[6]; m.dream_ch[1] = q[7];
+              // (the ports: masks since 2026-12-15, older files indexes, see PortsFromSaved)
+              m.clock_in = PortsFromSaved(q[0], MP_ALL); m.clock_out = PortsFromSaved(q[1], 0);
+              m.notes_in = PortsFromSaved(q[2], MP_ALL); m.notes_in_ch = q[3];
+              m.notes_out = PortsFromSaved(q[4], 0); m.thru = PortsFromSaved(q[5], 0);
+              m.dream_ch[0] = q[6]; m.dream_ch[1] = q[7];
               m.Sanitize();
               if (qn >= 9 && q[8] <= LAST_CURSOR) mod_cursor = int8_t(q[8]);
               if (qn >= 9 + 4 * NUM_CV_OUTS + 1 && q[9 + 4 * NUM_CV_OUTS] == 2)  // the MIDI outputs (not 35fab366's)

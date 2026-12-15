@@ -4,10 +4,13 @@
 //   USB   the computer (usbMIDI)
 //   HOST  a synth or controller on the module's USB host (usbHostMIDI[0..1])
 //   DIN   the MIDI jack (MIDI1 on Serial8, when the board has one)
-//   BUS   the Buchla 200e preset bus, clock and transport only, on the
-//         200e hardware (CLOCK IN and CLOCK OUT; Sascha 2026-12-15). The
-//         bus only takes MIDI from the manager: CLOCK OUT BUS sends only
-//         while this module is the manager (MANAGER ON)
+//   BUS   the Buchla 200e preset bus, on the 200e hardware only (Sascha
+//         2026-12-15: clock first, then notes too). The bus only takes MIDI
+//         from the manager: what LOOM sends there goes out only while this
+//         module is the manager (MANAGER ON). Its 4 buses are channels 1-4;
+//         other channels go to all 4
+// The setup screen is a matrix since 2026-12-15 (Sascha: "the text is kinda
+// hard to digest"): each row (CLOCK IN ... THRU) ticks any mix of the ports
 // Called from the main loop only (usbMIDI is not safe from an interrupt:
 // see DREAM's SendMidi), except MidiDinRealTime, which writes the jack's
 // serial port and nothing else.
@@ -19,56 +22,53 @@
 
 namespace loom {
 
-enum : uint8_t { MP_USB = 1, MP_HOST = 2, MP_DIN = 4, MP_ALL = 7, MP_BUS = 8 };  // (ALL: the cables, not the bus)
+enum : uint8_t { MP_USB = 1, MP_HOST = 2, MP_DIN = 4, MP_ALL = 7, MP_BUS = 8, MP_ANY = 15 };  // (ALL: the cables, not the bus)
 
-// the setup screen's port choices, as saved (an index) and as bits
-// (OFF USB HOST DIN ALL HOST+DIN: the last added later, so shown before ALL,
-// see MIDI_PORT_ORDER); CLOCK IN and NOTES IN have no OFF. BUS (the 200e
-// preset bus) only for CLOCK IN / OUT, last, and only on the 200e hardware
-enum : uint8_t { PI_OFF, PI_USB, PI_HOST, PI_DIN, PI_ALL, PI_HOST_DIN, PI_BUS };
-constexpr uint8_t MIDI_PORT_BITS[7] = {0, MP_USB, MP_HOST, MP_DIN, MP_ALL, MP_HOST | MP_DIN, MP_BUS};
-constexpr const char* MIDI_PORT_NAMES[7] = {"OFF", "USB", "HOST", "DIN", "ALL", "HOST+DIN", "BUS"};
-constexpr int MIDI_PORT_CHOICES = 7;
-constexpr uint8_t MIDI_PORT_ORDER[7] = {PI_OFF, PI_USB, PI_HOST, PI_DIN, PI_HOST_DIN, PI_ALL, PI_BUS};
-// a port choice turned a click (in MIDI_PORT_ORDER; no_off: from USB;
-// bus: BUS offered, on the 200e hardware)
-inline uint8_t StepPort(uint8_t v, int dir, bool no_off, bool bus = false) {
-  const int last = MIDI_PORT_CHOICES - ((bus && OC::Buchla200eHardware()) ? 1 : 2);
-  int i = 0;
-  while (i < MIDI_PORT_CHOICES - 1 && MIDI_PORT_ORDER[i] != v) i++;
-  int n = i + (dir > 0 ? 1 : dir < 0 ? -1 : 0);
-  if (n < (no_off ? 1 : 0)) n = no_off ? 1 : 0;
-  if (n > last) n = last;
-  return MIDI_PORT_ORDER[n];
+// the matrix's columns (BUS only on the 200e hardware)
+constexpr uint8_t MIDI_COL_BITS[4] = {MP_USB, MP_HOST, MP_DIN, MP_BUS};
+constexpr const char* MIDI_COL_NAMES[4] = {"USB", "HST", "DIN", "BUS"};
+inline int MidiCols() { return OC::Buchla200eHardware() ? 4 : 3; }
+inline uint8_t MidiPortsHere() { return OC::Buchla200eHardware() ? MP_ANY : MP_ALL; }
+
+// the ports as saved: a mask with bit 7 set (since 2026-12-15); before, an
+// index into OFF USB HOST DIN ALL HOST+DIN (BUS: 6, build 4730 only), which
+// a file from then still holds and is read as its ports
+constexpr uint8_t MIDI_OLD_BITS[7] = {0, MP_USB, MP_HOST, MP_DIN, MP_ALL, MP_HOST | MP_DIN, MP_BUS};
+inline uint8_t PortsSaved(uint8_t ports) { return uint8_t(0x80 | (ports & MP_ANY)); }
+inline uint8_t PortsFromSaved(uint8_t v, uint8_t dflt) {
+  if (v & 0x80) return uint8_t(v & MP_ANY);
+  return v < 7 ? MIDI_OLD_BITS[v] : dflt;
 }
 
-// the MIDI page's setup (saved with the settings, see SAVE_VERSION 42)
+// the MIDI page's setup (saved with the settings), the ports as MP_ bits
 struct MidiSetup {
-  uint8_t clock_in = 4;     // CLOCK IN: USB HOST DIN ALL (index 1..4; ALL)
-  uint8_t clock_out = 0;    // CLOCK OUT: OFF USB HOST DIN ALL (OFF)
-  uint8_t notes_in = 4;     // NOTES IN: USB HOST DIN ALL (ALL)
-  uint8_t notes_in_ch = 0;  // ... its channel: 0 OMNI, 1-16
-  uint8_t notes_out = 0;    // NOTES OUT: OFF USB HOST DIN ALL HOST+DIN (OFF: the PRESET OFF,
-                            // nothing sent until a PRESET or this is chosen; was ALL until 2026-12-09)
-  uint8_t thru = 0;         // THRU: what comes in there goes out on the other ports (OFF)
+  uint8_t clock_in = MP_ALL;  // CLOCK IN (none ticked: no clock followed)
+  uint8_t clock_out = 0;      // CLOCK OUT
+  uint8_t notes_in = MP_ALL;  // NOTES IN
+  uint8_t notes_in_ch = 0;    // ... its channel: 0 OMNI, 1-16
+  uint8_t notes_out = 0;      // NOTES OUT (none: the PRESET OFF, nothing sent until a PRESET
+                              // or a port is chosen; was ALL until 2026-12-09)
+  uint8_t thru = 0;           // THRU: what comes in on these goes out on the other ports
   uint8_t dream_ch[2] = {1, 5};  // DREAM's first channel, track A / B (its 4 layers from there)
-  uint8_t ClockIn() const { return MIDI_PORT_BITS[clock_in]; }
-  uint8_t ClockOut() const { return MIDI_PORT_BITS[clock_out]; }
-  uint8_t NotesIn() const { return MIDI_PORT_BITS[notes_in]; }
-  uint8_t NotesOut() const { return MIDI_PORT_BITS[notes_out]; }
-  uint8_t Thru() const { return MIDI_PORT_BITS[thru]; }
+  uint8_t ClockIn() const { return clock_in; }
+  uint8_t ClockOut() const { return clock_out; }
+  uint8_t NotesIn() const { return notes_in; }
+  uint8_t NotesOut() const { return notes_out; }
+  uint8_t Thru() const { return thru; }
+  // the matrix's row r (0 CLOCK IN, 1 CLOCK OUT, 2 NOTES IN, 3 NOTES OUT, 4 THRU)
+  uint8_t& Row(int r) { return r == 0 ? clock_in : r == 1 ? clock_out : r == 2 ? notes_in : r == 3 ? notes_out : thru; }
+  uint8_t Row(int r) const { return const_cast<MidiSetup*>(this)->Row(r); }
   void Sanitize() {
-    if (clock_in < 1 || clock_in > 6) clock_in = 4;   // (6: BUS)
-    if (clock_out > 6) clock_out = 0;
-    if (notes_in < 1 || notes_in > 5) notes_in = 4;
+    for (int r = 0; r < 5; r++) Row(r) &= MP_ANY;
     if (notes_in_ch > 16) notes_in_ch = 0;
-    if (notes_out > 5) notes_out = 0;
-    if (thru > 5) thru = 0;
     for (auto& c : dream_ch) if (c < 1 || c > 13) c = 1;
   }
 };
 inline MidiSetup midi_setup;
-constexpr int MIDI_SETUP_ROWS = 9;  // PRESET, CLOCK IN, CLOCK OUT, NOTES IN, NOTE CH, NOTES OUT, THRU, DREAM A, DREAM B
+// the setup screen's rows: PRESET (in the title), the matrix's 5, then NOTE CH, DREAM A, DREAM B
+constexpr int MIDI_SETUP_ROWS = 9;
+constexpr int MIDI_MATRIX_FIRST = 1, MIDI_MATRIX_ROWS = 5;
+inline bool MidiMatrixRow(int field) { return field >= MIDI_MATRIX_FIRST && field < MIDI_MATRIX_FIRST + MIDI_MATRIX_ROWS; }
 
 // the setup screen's PRESET: a whole setup at once (what it sets; CLOCK IN,
 // NOTES IN and NOTE CH are left as they are). Shown as the one the settings
@@ -77,14 +77,14 @@ constexpr int MIDI_SETUP_ROWS = 9;  // PRESET, CLOCK IN, CLOCK OUT, NOTES IN, NO
 //   DAW    notes and clock to the computer (USB); the MIDI outputs A-H on
 //          channels 9-16 (DREAM A has 1-4, B 5-8)
 //   SYNTH  notes and clock to the jack and the USB host; MIDI outputs off
-//   ALL    notes and clock everywhere; MIDI outputs A-H on 9-16
+//   ALL    notes and clock on every cable (USB, HOST, DIN; not the bus); MIDI outputs A-H on 9-16
 // A preset other than OFF also turns DREAM's OUT to send MIDI (OFF -> MIDI,
 // CV -> CV+MI)
 enum : uint8_t { PRESET_OFF, PRESET_DAW, PRESET_SYNTH, PRESET_ALL, PRESETS, PRESET_CUSTOM = PRESETS };
 constexpr const char* MIDI_PRESET_NAMES[PRESETS + 1] = {"OFF", "DAW", "SYNTH", "ALL", "CUSTOM"};
 struct MidiPreset { uint8_t clock_out, notes_out, out_ch0; };  // out_ch0: output A's channel (0: outputs off)
 constexpr MidiPreset MIDI_PRESETS[PRESETS] = {
-  {PI_OFF, PI_OFF, 0}, {PI_USB, PI_USB, 9}, {PI_HOST_DIN, PI_HOST_DIN, 0}, {PI_ALL, PI_ALL, 9}};
+  {0, 0, 0}, {MP_USB, MP_USB, 9}, {MP_HOST | MP_DIN, MP_HOST | MP_DIN, 0}, {MP_ALL, MP_ALL, 9}};
 
 // a channel message (note on / off, CC, pressure ...) to the ports:
 // status 0x80..0xE0 with the channel in its low 4 bits (0-15)
@@ -189,6 +189,7 @@ inline void MidiSend(uint8_t ports, uint8_t status, uint8_t d1, uint8_t d2) {
   const uint8_t type = status & 0xF0, ch = uint8_t((status & 15) + 1);
   if (type < 0x80 || type > 0xE0) return;
   midi_loop.Sent_(ports, status, d1, d2);
+  if (ports & MP_BUS) OC::PresetBus::QueueMidiTx(type, ch, d1, d2);  // (nothing unless MANAGER ON)
   if (ports & MP_USB) usbMIDI.send(type, d1, d2, ch, 0);
   if (ports & MP_HOST) for (auto& h : usbHostMIDI) h.send(type, d1, d2, ch, 0);
   if ((ports & MP_DIN) && MIDI_Uses_Serial8) MIDI1.send(midi::MidiType(type), d1, d2, ch);
@@ -232,7 +233,7 @@ inline void MidiAllNotesOff(uint8_t ports) {
 // SysEx (LOOM doesn't read it)
 inline void MidiThru(uint8_t from, uint8_t type, uint8_t ch, uint8_t d1, uint8_t d2) {
   if (!(midi_setup.Thru() & from) || type < 0x80 || type > 0xE0) return;
-  const uint8_t to = uint8_t(MP_ALL & ~from);
+  const uint8_t to = uint8_t(MidiPortsHere() & ~from);
   MidiSend(to, uint8_t(type | ((ch - 1) & 15)), d1, d2);
 }
 
