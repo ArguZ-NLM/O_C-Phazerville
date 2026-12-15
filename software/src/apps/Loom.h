@@ -2855,6 +2855,27 @@ FLASHMEM void AppLoom::MainLoop() {
     }
     Serial.println();
   }
+  // the CPU guard's sum (see Admit): what a new device or a costlier
+  // setting is added to, against CPU_ACCOUNT, and the load against CPU_BUDGET
+  {
+    float account = CPU_BASE;
+    Serial.printf("  CPU guard: base %d", int(CPU_BASE));
+    for (int t = 0; t < NUM_TRACKS; t++) {
+      const Track& tr = tracks[t];
+      const float src = SourceCost(tr, tr.choice[SOURCE]);
+      account += src;
+      Serial.printf(" | %c src %d.%d", t ? 'R' : 'L', int(src), int(src * 10) % 10);
+      for (int s = SOURCE + 1; s < SLOT_COUNT; s++) {
+        if (tr.bypass >> s & 1) continue;
+        const Device* d = tr.current(s);
+        const float w = WorstCost(d);
+        account += w;
+        if (d) Serial.printf(" %s %d.%d", d->def.tag, int(w), int(w * 10) % 10);
+      }
+    }
+    Serial.printf(" = %d of %d; load %d%% of %d\n", int(account + 0.5f), int(CPU_ACCOUNT),
+                  int(audio_load * 100.0f + 0.5f), int(CPU_BUDGET));
+  }
   // BEATER's engine: where it sits
   for (int t = 0; t < NUM_TRACKS; t++)
     if (Device* d = tracks[t].inst[RESONATOR][2]) if (d->active && d->ok())
