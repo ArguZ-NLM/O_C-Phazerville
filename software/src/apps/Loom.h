@@ -1314,8 +1314,15 @@ FLASHMEM void AppLoom::ParkBypassed(int t) {
 // the load doesn't show it yet); no: CPU FULL
 FLASHMEM bool AppLoom::Admit(float extra) {
   using namespace loom;
-  if (extra <= 0.0f) return true;
   const float pending = millis() - admit_at < 1000 ? admit_pending : 0.0f;
+  if (extra <= 0.0f) {
+    // a lighter choice gives back what was let in a moment ago: turning the
+    // SOURCE knob to and fro (DREAM, SID, DREAM ...) piled up the costs of
+    // choices already left again, and CPU FULL came with the load at 12 %
+    // (Sascha 2026-12-15)
+    admit_pending = pending + extra > 0.0f ? pending + extra : 0.0f;
+    return true;
+  }
   float account = CPU_BASE;
   for (const Track& tr : tracks) {
     account += SourceCost(tr, tr.choice[SOURCE]);
