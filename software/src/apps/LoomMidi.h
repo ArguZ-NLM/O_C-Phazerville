@@ -19,6 +19,7 @@
 #include "../HSMIDI.h"   // usbMIDI, usbHostMIDI, MIDI1
 #include "../OC_gpio.h"  // MIDI_Uses_Serial8, Buchla200eHardware
 #include "../PresetBus.h" // the bus MIDI rings
+#include "../PresetBusUI.h"  // MANAGER ON (status)
 
 namespace loom {
 

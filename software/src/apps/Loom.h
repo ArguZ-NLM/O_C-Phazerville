@@ -2862,6 +2862,15 @@ FLASHMEM void AppLoom::MainLoop() {
     }
     Serial.println();
   }
+  // the 200e preset bus: manager or not, MIDI out / in (LOOM sends there only
+  // as the manager), and where NOTE OUT / CLOCK OUT go
+  if (OC::Buchla200eHardware()) {
+    const auto& bs = OC::PresetBus::GetStats();
+    Serial.printf("  BUS: manager %s, MIDI out %lu (dropped %lu), MIDI in %lu | NOTE OUT %x CLOCK OUT %x (8 = BUS)\n",
+                  OC::PresetBusUI::ActiveMode() ? "ON" : "off", (unsigned long)bs.midi_tx,
+                  (unsigned long)bs.midi_tx_drop, (unsigned long)bs.midi_rx,
+                  midi_setup.NotesOut(), midi_setup.ClockOut());
+  }
   // the CPU guard's sum (see Admit): what a new device or a costlier
   // setting is added to, against CPU_ACCOUNT, and the load against CPU_BUDGET
   {
