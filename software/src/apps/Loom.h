@@ -1903,46 +1903,55 @@ struct MidiClockOut {
   uint8_t starts = 0;     // clock_starts when it was last seen
   static double Pos() { return double(clock_beat_n) + double(clock_beat_ph); }  // in beats
   static int64_t Due(double pos) { return int64_t(floor(pos * 24.0 + 1e-6)) + 1; }  // clocks due by then, the downbeat's too
-  void Begin(uint8_t to, double pos) {
-    if (!to) return;
-    if (pos < 1.0 / 48.0) {  // (at the top: Start, its first clock the downbeat)
-      MidiRealTime(to, 0xFA);
-      sent = 0;
-    } else {                 // (elsewhere: from the 16th it is in)
-      const uint16_t spp = uint16_t(std::min(16383.0, floor(pos * 4.0)));
-      MidiSongPosition(to, spp);
-      MidiRealTime(to, 0xFB);
-      sent = int64_t(spp) * 6;
-    }
-  }
+  void Begin(uint8_t to, double pos);
   void Stop(uint8_t to) { if (to) MidiRealTime(to, 0xFC); }
-  void Run() {
-    const uint8_t to = midi_setup.ClockOut();
-    const bool own = tempo_clock && !tempo_clock->midi();  // (following MIDI: passed on in LoomReadMIDI)
-    const bool restarted = starts != clock_starts;
-    starts = clock_starts;
-    if (!own || !clock_running || !to) {
-      if (running) Stop(ports);
-      running = false;
-      return;
-    }
-    const double pos = Pos();
-    if (!running) {
-      ports = to;
-      Begin(ports, pos);
-      running = true;
-    } else if (to != ports || restarted || Due(pos) < sent || Due(pos) - sent > 48) {
-      // CLOCK OUT changed, restarted, or the clock jumped (back, or more
-      // than two beats on): every receiver told where it is now, rather
-      // than sent a burst (or nothing to the new port)
-      Stop(ports);
-      ports = to;
-      Begin(ports, pos);
-    }
-    const int64_t due = Due(pos);
-    while (sent < due) { MidiRealTime(ports, 0xF8); sent++; }
-  }
+  void Run();
 };
+// (in flash: once a ms is plenty, and the fast memory is all but full)
+FLASHMEM void MidiClockOut::Begin(uint8_t to, double pos) {
+  if (!to) return;
+  if (pos < 1.0 / 48.0) {  // (at the top: Start, its first clock the downbeat)
+    MidiRealTime(to, 0xFA);
+    sent = 0;
+  } else {                 // (elsewhere: from the 16th it is in)
+    // (a Song Position ends at 16383, 1024 bars: past that it goes round,
+    // the bars kept. `sent` is always the real place: until 2026-12-23 it
+    // was the capped one, and every clock since then was sent at once: with
+    // the clock over 34 min in, the jack held the main loop up for seconds,
+    // and the module froze and restarted at PRESET SYNTH)
+    const int64_t sixteenths = int64_t(floor(pos * 4.0));
+    MidiSongPosition(to, uint16_t(sixteenths & 0x3FFF));
+    MidiRealTime(to, 0xFB);
+    sent = sixteenths * 6;
+  }
+}
+FLASHMEM void MidiClockOut::Run() {
+  const uint8_t to = midi_setup.ClockOut();
+  const bool own = tempo_clock && !tempo_clock->midi();  // (following MIDI: passed on in LoomReadMIDI)
+  const bool restarted = starts != clock_starts;
+  starts = clock_starts;
+  if (!own || !clock_running || !to) {
+    if (running) Stop(ports);
+    running = false;
+    return;
+  }
+  const double pos = Pos();
+  if (!running) {
+    ports = to;
+    Begin(ports, pos);
+    running = true;
+  } else if (to != ports || restarted || Due(pos) < sent || Due(pos) - sent > 48) {
+    // CLOCK OUT changed, restarted, or the clock jumped (back, or more
+    // than two beats on): every receiver told where it is now, rather
+    // than sent a burst (or nothing to the new port)
+    Stop(ports);
+    ports = to;
+    Begin(ports, pos);
+  }
+  const int64_t due = Due(pos);
+  if (due - sent > 48) sent = due - 1;  // (never a burst, whatever happens)
+  while (sent < due) { MidiRealTime(ports, 0xF8); sent++; }
+}
 inline MidiClockOut midi_clock_out;
 }  // namespace loom
 
