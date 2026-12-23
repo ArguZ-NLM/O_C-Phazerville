@@ -35,6 +35,7 @@
 #include "OC_global_settings.h"
 #include "OC_ADC.h"
 #include "OC_calibration.h"
+#include "DualBoot.h"
 #include "OC_digital_inputs.h"
 #include "OC_menus.h"
 #include "OC_strings.h"
@@ -294,10 +295,80 @@ FLASHMEM __attribute__((noinline)) void BootMenu(const bool show) {
 }
 #endif
 
+#ifdef DUAL_BOOT
+static bool dual_menu = false;  // Z held at power-up, or asked for over USB
+
+static bool LoomPresent() {
+  const uint32_t *ivt = (const uint32_t *)(DualBoot::kLoomBase + 0x1000);
+  return (ivt[0] & 0xFF) == 0xD1 && ivt[1] > DualBoot::kLoomBase && ivt[1] < DualBoot::kLoomEnd;
+}
+
+// the very first code after a restart: nothing is set up yet, as LOOM expects
+extern "C" FLASHMEM void startup_early_hook(void) {
+  if (SRC_GPR8 != DualBoot::kGoLoom) return;
+  SRC_GPR8 = 0;
+  asm volatile("dsb");
+  const uint32_t entry = *(const uint32_t *)(DualBoot::kLoomBase + 0x1000 + 4);
+  ((void (*)(void))entry)();
+}
+
+// before USB: on to LOOM when it is the saved choice and Z is not held
+FLASHMEM __attribute__((noinline)) static void DualBootCheck() {
+  const uint32_t request = SRC_GPR8;
+  SRC_GPR8 = 0;
+  if (!LoomPresent()) return;
+  OC::Pinout_Detect();
+  bool z = false;
+  if (but_mid != 255) {
+    pinMode(but_mid, INPUT_PULLUP);
+    delay(2);
+    z = !digitalRead(but_mid);
+  }
+  dual_menu = z || request == DualBoot::kGoMenu;
+  if (!dual_menu && DualBoot::Choice() == DualBoot::kLoom) DualBoot::Restart(DualBoot::kGoLoom);
+}
+
+FLASHMEM __attribute__((noinline)) static void DualBootMenu() {
+  int pick = -1;
+  while (true) {
+    const bool a = OC::ui.read_immediate(OC::CONTROL_BUTTON_A);
+    const bool b = OC::ui.read_immediate(OC::CONTROL_BUTTON_B);
+    if (a) pick = 0;
+    if (b) pick = 1;
+    if (Serial.available()) {
+      const int c = Serial.read();
+      if (c == 'a') pick = 0;
+      if (c == 'b') pick = 1;
+      if (c == 'V') Serial.println("Dual boot menu: a = Phazerville, b = LOOM");
+    }
+    const int now = pick >= 0 ? pick : (DualBoot::Choice() == DualBoot::kLoom ? 1 : 0);
+    GRAPHICS_BEGIN_FRAME(true);
+    graphics.setPrintPos(1, 5);
+    graphics.print("Start with:");
+    graphics.setPrintPos(1, 22);
+    graphics.print("A: Phazerville");
+    graphics.setPrintPos(1, 36);
+    graphics.print("B: LOOM");
+    graphics.invertRect(0, now ? 34 : 20, 128, 12);
+    graphics.setPrintPos(1, 55);
+    graphics.print("(Z at power-up: here)");
+    GRAPHICS_END_FRAME();
+    OC::CORE::FlushTasks();
+    delay(1);
+    if (pick >= 0 && !a && !b) break;
+  }
+  DualBoot::SetChoice(pick ? DualBoot::kLoom : DualBoot::kPhazerville);
+  if (pick) DualBoot::Restart(DualBoot::kGoLoom);
+}
+#endif
+
 #if defined(__IMXRT1062__)
 // fill DMAMEM with zeroes to be safe
 extern unsigned long _heap_start;
 extern "C" FLASHMEM void startup_middle_hook(void) {
+#ifdef DUAL_BOOT
+  DualBootCheck();  // (before the memory is cleared: LOOM's crash notes are in it)
+#endif
   memset((void *)0x20200000, 0, (uint32_t)&_heap_start - 0x20200000u);
 }
 
@@ -457,6 +528,9 @@ FLASHMEM void setup() {
   thisUSB.begin();
 #endif
 
+#ifdef DUAL_BOOT
+  if (dual_menu) DualBootMenu();
+#endif
 #if defined(MULTIBOOT) && (MULTIBOOT == 0)
   delay(100);
   BootMenu(OC::ui.read_immediate(OC::CONTROL_BUTTON_Z));
@@ -636,6 +710,16 @@ void SerialHandler() {
         case FOURCCS("!weP"): // lock the door behind you if you want
           unlocked = false;
           continue;
+#ifdef DUAL_BOOT
+        case FOURCCS("LOOM"):  // restart into LOOM
+          Serial.println("Restarting into LOOM");
+          Serial.send_now();
+          delay(50);
+          DualBoot::SetChoice(DualBoot::kLoom);
+          DualBoot::Restart(DualBoot::kGoLoom);
+        case FOURCCS("MENU"):  // restart into the dual boot menu
+          DualBoot::Restart(DualBoot::kGoMenu);
+#endif
         case FOURCCS("hey."):
           Serial.println(OC::Strings::greetings[random(OC::Strings::num_greetings)]);
           continue;
