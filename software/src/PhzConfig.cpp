@@ -168,8 +168,9 @@ FLASHMEM bool XenoFS::begin_dual() {
   uint32_t bytes = 0;
   const uint32_t old_size = 4 * 1024 * 1024;
   flash_base = 0x60000000 + kFlashBytes - old_size;
-  if (held && superblock_block_size(flash_base, old_size) == kXenoBlock) {
-    configure(old_size, kXenoBlock);
+  const uint32_t old_block = superblock_block_size(flash_base, old_size);
+  if (held && old_block) {
+    configure(old_size, old_block);  // (64 KB blocks on modules other than the 2X0)
     lfs_dir_t dir;
     if (lfs_mount(&lfs, &config) >= 0) {
       if (lfs_dir_open(&lfs, &dir, "/") >= 0) {
