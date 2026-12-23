@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <vector>
 #include "PhzConfig.h"
+#include "DualBoot.h"
 #include "OC_gpio.h"
 #include "PresetStage.h"
 #include "HSUtils.h"
@@ -104,6 +105,9 @@ FLASHMEM bool XenoFS::begin(uint32_t size) {
   flash_base = 0;
   size = (size + 0xFFFF) & 0xFFFF0000;
   if (size == 0) return false;
+#ifdef DUAL_BOOT
+  return begin_dual();
+#endif
   const uint32_t program_size = (uint32_t)&_flashimagelen;
   if (program_size >= kFlashBytes || size > kFlashBytes - program_size) return false;
   flash_base = 0x60000000 + kFlashBytes - size;
@@ -142,6 +146,83 @@ FLASHMEM bool XenoFS::begin(uint32_t size) {
   mounted = true;
   return true;
 }
+
+#ifdef DUAL_BOOT
+// LOOM's own files, apart from Phazerville's. The first start copies LOOM's
+// files over from the shared storage; that one is only read, never written.
+FLASHMEM bool XenoFS::begin_dual() {
+  const uint32_t base = DualBoot::kLoomFiles, size = DualBoot::kLoomFilesSize;
+  flash_base = base;
+  if (superblock_block_size(base, size) == kXenoBlock) {
+    configure(size, kXenoBlock);
+    configured = true;
+    if (lfs_mount(&lfs, &config) >= 0) { mounted = true; return true; }
+    serial_printf("LittleFS: LOOM's files will not mount; reformatting\n");
+  }
+
+  struct Held { char name[24]; uint8_t *data; uint32_t size; };
+  static constexpr int kMaxHeld = 64;
+  static constexpr uint32_t kMaxBytes = 400 * 1024;
+  Held *held = (Held *)extmem_malloc(sizeof(Held) * kMaxHeld);
+  int count = 0, skipped = 0;
+  uint32_t bytes = 0;
+  const uint32_t old_size = 4 * 1024 * 1024;
+  flash_base = 0x60000000 + kFlashBytes - old_size;
+  if (held && superblock_block_size(flash_base, old_size) == kXenoBlock) {
+    configure(old_size, kXenoBlock);
+    lfs_dir_t dir;
+    if (lfs_mount(&lfs, &config) >= 0) {
+      if (lfs_dir_open(&lfs, &dir, "/") >= 0) {
+        struct lfs_info info;
+        while (lfs_dir_read(&lfs, &dir, &info) > 0) {
+          if (info.type != LFS_TYPE_REG) continue;
+          if (count == kMaxHeld || strlen(info.name) >= sizeof(held[0].name) ||
+              bytes + info.size > kMaxBytes) { ++skipped; continue; }
+          Held &h = held[count];
+          strcpy(h.name, info.name);
+          h.size = info.size;
+          h.data = (uint8_t *)extmem_malloc(info.size + 1);
+          if (!h.data) { ++skipped; continue; }
+          ++count;
+          bytes += h.size;
+        }
+        lfs_dir_close(&lfs, &dir);
+      }
+      for (int i = 0; i < count; ++i) {
+        Held &h = held[i];
+        lfs_file_t f;
+        bool ok = lfs_file_open(&lfs, &f, h.name, LFS_O_RDONLY) >= 0;
+        if (ok) {
+          ok = lfs_file_read(&lfs, &f, h.data, h.size) == (lfs_ssize_t)h.size;
+          lfs_file_close(&lfs, &f);
+        }
+        if (!ok) { extmem_free(h.data); h.data = nullptr; ++skipped; }
+      }
+      lfs_unmount(&lfs);
+    }
+  }
+
+  flash_base = base;
+  configure(size, kXenoBlock);
+  configured = true;
+  mounted = lfs_format(&lfs, &config) >= 0 && lfs_mount(&lfs, &config) >= 0;
+  int written = 0;
+  for (int i = 0; i < count; ++i) {
+    Held &h = held[i];
+    if (!h.data) continue;
+    lfs_file_t f;
+    if (mounted && lfs_file_open(&lfs, &f, h.name, LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC) >= 0) {
+      const bool ok = lfs_file_write(&lfs, &f, h.data, h.size) == (lfs_ssize_t)h.size;
+      if (lfs_file_close(&lfs, &f) >= 0 && ok) ++written;
+    }
+    extmem_free(h.data);
+  }
+  if (held) extmem_free(held);
+  serial_printf("LittleFS: LOOM's own storage made, %d of %d files copied (%lu bytes, %d skipped)\n",
+                written, count, (unsigned long)bytes, skipped);
+  return mounted;
+}
+#endif
 
 FLASHMEM bool XenoFS::migrate_legacy() {
   struct Held { char name[16]; uint8_t *data; uint32_t size; bool kept; };

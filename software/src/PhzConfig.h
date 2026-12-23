@@ -41,6 +41,9 @@ namespace PhzConfig {
     static int flash_sync(const struct lfs_config *) { return 0; }
     void configure(uint32_t partition_bytes, uint32_t block_bytes);
     bool migrate_legacy();
+#ifdef DUAL_BOOT
+    bool begin_dual();
+#endif
 #endif
   };
 

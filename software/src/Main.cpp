@@ -36,6 +36,7 @@ char g_warp_report[200] = "WARP: nothing loaded yet\n";  // what WARP loaded las
 #include "OC_gpio.h"
 #include "OC_global_settings.h"
 #include "OC_ADC.h"
+#include "DualBoot.h"
 #include "OC_calibration.h"
 #include "OC_digital_inputs.h"
 #include "OC_menus.h"
@@ -937,6 +938,16 @@ void FASTRUN loop() {
               cl.close();
             }
             break;
+#ifdef DUAL_BOOT
+          case 'v':  // restart into Phazerville
+            Serial.println("Restarting into Phazerville");
+            Serial.send_now();
+            delay(50);
+            DualBoot::SetChoice(DualBoot::kPhazerville);
+            DualBoot::Restart(0);
+          case 't':  // restart into the dual boot menu
+            DualBoot::Restart(DualBoot::kGoMenu);
+#endif
           case 'Q': {  // Loom's settings file, in hex
             File sf = PhzConfig::myfs.open("LOOM.BIN", FILE_READ);
             Serial.printf("--- LOOM.BIN %d bytes ---\n", sf ? int(sf.size()) : -1);

@@ -83,7 +83,34 @@ static DMAMEM AppData app_data;
 #ifndef __IMXRT1062__
 static GlobalSettingsStorage global_settings_storage;
 #endif
+#ifdef DUAL_BOOT
+// a file in LOOM's own storage: the EEPROM page belongs to Phazerville
+static DMAMEM AppDataStorage shared;
+// (free functions: FLASHMEM is ignored on functions inside a struct)
+FLASHMEM __attribute__((noinline)) static bool LoadAppFile(AppData &d) {
+  File f = PhzConfig::myfs.open("APPDATA.BIN", FILE_READ);
+  if (!f) return shared.Load(d);  // the first start: what LOOM last saved in the EEPROM (only read)
+  const bool ok = f.read((uint8_t *)&d, sizeof(d)) == int(sizeof(d)) && d.used <= sizeof(d.data);
+  f.close();
+  return ok;
+}
+FLASHMEM __attribute__((noinline)) static void SaveAppFile(const AppData &d) {
+  File f = PhzConfig::myfs.open("APPDATA.BIN", FILE_WRITE_BEGIN);
+  if (!f) return;
+  f.write((const uint8_t *)&d, sizeof(d));
+  f.close();
+}
+struct AppDataFile {
+  static constexpr size_t PAGESIZE = sizeof(AppData), PAGES = 1, LENGTH = sizeof(AppData);
+  int page_index() const { return 0; }
+  void Init() { PhzConfig::myfs.remove("APPDATA.BIN"); }
+  bool Load(AppData &d) { return LoadAppFile(d); }
+  void Save(const AppData &d) { SaveAppFile(d); }
+};
+static AppDataFile app_data_storage;
+#else
 static DMAMEM AppDataStorage app_data_storage;
+#endif
 
 #ifdef __IMXRT1062__
 enum GlobalSettingsDataKeys : uint16_t {
@@ -203,6 +230,7 @@ static void SaveGlobalSettings() {
 
   BuildGlobalSettingsValues();
 
+#ifndef DUAL_BOOT  // (the card's scales belong to Phazerville)
   if (SDcard_Ready) {
     char filename[] = "000.SCL";
     for (size_t i = 0; i < Scales::SCALE_USER_COUNT; ++i) {
@@ -215,6 +243,7 @@ static void SaveGlobalSettings() {
       file.close();
     }
   }
+#endif
 
   PhzConfig::save_config(); // save to default config file
 #else // --- Teensy 3.2
@@ -570,10 +599,13 @@ bool AppSwitcher::Init(bool reset_settings) {
   if (reset_settings || !global_settings.valid) {
     if (ui.ConfirmReset()) {
       APPS_SERIAL_PRINTLN("Erase EEPROM ...");
+
+#ifndef DUAL_BOOT  // (Phazerville's)
       EEPtr d = EEPROM_GLOBALSETTINGS_START;
       size_t len = EEPROMStorage::LENGTH - EEPROM_GLOBALSETTINGS_START;
       while (len--)
         *d++ = 0;
+#endif
       APPS_SERIAL_PRINTLN("...done");
       APPS_SERIAL_PRINTLN("Skip settings, using defaults...");
 #ifdef __IMXRT1062__
@@ -689,10 +721,12 @@ bool AppSwitcher::Init(bool reset_settings) {
 FLASHMEM
 void AppSwitcher::FactoryReset() {
   if (!ui.ConfirmReset()) return;
+#ifndef DUAL_BOOT  // (Phazerville's)
   EEPtr d = EEPROM_GLOBALSETTINGS_START;
   size_t len = EEPROMStorage::LENGTH - EEPROM_GLOBALSETTINGS_START;
   while (len--)
     *d++ = 0;
+#endif
 #ifdef __IMXRT1062__
   PhzConfig::eraseFiles();
 #else
